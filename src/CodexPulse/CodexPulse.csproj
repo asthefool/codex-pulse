@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Version>0.3.0</Version>
+    <Product>Codex Pulse</Product>
+    <Authors>Codex Pulse contributors</Authors>
+    <Copyright>Copyright © 2026 Codex Pulse contributors</Copyright>
+    <Description>Local usage monitor for Codex on Windows</Description>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Pulse.ico</ApplicationIcon>
+    <PublishRepositoryUrl>false</PublishRepositoryUrl>
+    <Deterministic>true</Deterministic>
+    <DebugType>none</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="o200k_base.tiktoken" />
+    <EmbeddedResource Include="tiktoken-LICENSE.txt" />
+    <Resource Include="GoogleSansFlex-Medium.ttf" />
+    <EmbeddedResource Include="GoogleSansFlex-OFL.txt" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,44 @@
+# 构建与编辑器
+bin/
+obj/
+artifacts/
+publish/
+.vs/
+.idea/
+*.user
+*.suo
+*.exe
+*.pdb
+
+# 本地偏好、日志和会话
+preferences.json*
+*.log
+*.jsonl
+*.sqlite*
+*.db
+*.db-*
+*.db.*
+*.jsonl.*
+*.sqlite-*
+*.dmp
+*.zip
+*.sha256
+.env
+.env.*
+
+# 诊断报告、面板截图和录屏可能含有真实会话信息
+check.json
+check-*.json
+host.txt
+*-trace.csv
+mount-test.json
+layout.txt
+*.png
+!/assets/usage-demo.png
+!/assets/overview.png
+!/assets/calls.png
+!/assets/welcome.png
+!/assets/summary.png
+!/assets/steps-dark.png
+*.mp4
+*.npz

@@ -1,0 +1,17 @@
+* text=auto eol=lf
+*.cs text eol=lf
+*.csproj text eol=lf
+*.xaml text eol=lf
+*.sln text eol=crlf
+*.manifest text eol=crlf
+# 保留上游许可的原始字节，确保嵌入的资源一致。
+*.txt -text
+*.ttf binary
+*.tiktoken binary
+*.ico binary
+*.png binary
+*.gif binary
+*.svg text eol=lf
+*.ps1 text eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf

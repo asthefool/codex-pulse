@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 318" width="1200" height="318" role="img" aria-labelledby="title desc">
+  <title id="title">Codex Pulse</title>
+  <desc id="desc">A pulse trace and a sample Codex status bar showing 72 tokens per second, 2.2 seconds to first token and 61% context usage.</desc>
+  <defs>
+    <linearGradient id="base" x2="1" y2=".4">
+      <stop stop-color="#08163d"/><stop offset=".55" stop-color="#0c2868"/><stop offset="1" stop-color="#124ace"/>
+    </linearGradient>
+    <linearGradient id="wave">
+      <stop stop-color="#658aff" stop-opacity="0"/><stop offset=".28" stop-color="#739aff"/>
+      <stop offset=".58" stop-color="#45e7ea"/><stop offset=".92" stop-color="#95adff"/><stop offset="1" stop-color="#bddcff"/>
+    </linearGradient>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="1.15" fill="#95adff" opacity=".34"/>
+    </pattern>
+    <clipPath id="frame"><rect width="1200" height="318" rx="25"/></clipPath>
+    <path id="line" d="M455 227 C600 227 622 158 735 158 S780 48 812 48 C841 48 858 259 905 259 S940 124 1013 124 S1155 185 1240 83"/>
+    <style>
+      @media (prefers-reduced-motion: no-preference) {
+        .scan { animation: trace 4.6s ease-in-out infinite }
+        @keyframes trace { 0% { stroke-dashoffset: 160 } 84%,100% { stroke-dashoffset: -1040 } }
+      }
+    </style>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1200" height="318" fill="url(#base)"/>
+    <rect x="565" width="635" height="318" fill="url(#grid)"/>
+    <g fill="none" stroke="url(#wave)" stroke-width="1.55">
+    <path opacity="0.63" d="M455 227 C600 227 622 158 735 158 S780 48 812 48 C841 48 858 259 905 259 S940 124 1013 124 S1155 185 1240 83"/>
+    <path opacity="0.59" d="M455 225 C600 225 622 164 735 161 S784 51 816 51 C845 51 859 253 908 255 S944 127 1016 127 S1155 187 1240 89"/>
+    <path opacity="0.55" d="M455 223 C600 223 622 170 735 163 S787 54 819 54 C848 54 860 247 911 251 S948 129 1020 129 S1155 190 1240 94"/>
+    <path opacity="0.51" d="M455 222 C600 222 622 177 735 166 S791 58 823 58 C852 58 861 241 915 246 S952 132 1023 132 S1155 192 1240 100"/>
+    <path opacity="0.48" d="M455 220 C600 220 622 183 735 168 S794 61 826 61 C855 61 862 235 918 242 S955 134 1027 134 S1155 194 1240 106"/>
+    <path opacity="0.44" d="M455 218 C600 218 622 189 735 171 S798 64 830 64 C859 64 863 229 921 238 S959 137 1030 137 S1155 197 1240 111"/>
+    <path opacity="0.42" d="M455 216 C600 216 622 195 735 173 S801 67 833 67 C862 67 864 223 924 234 S963 140 1034 140 S1155 199 1240 117"/>
+    <path opacity="0.39" d="M455 214 C600 214 622 201 735 176 S805 70 837 70 C866 70 865 217 927 230 S967 142 1037 142 S1155 201 1240 122"/>
+    <path opacity="0.36" d="M455 213 C600 213 622 207 735 179 S808 73 840 73 C869 73 866 212 931 225 S971 145 1040 145 S1155 203 1240 128"/>
+    <path opacity="0.34" d="M455 211 C600 211 622 214 735 181 S812 77 844 77 C873 77 867 206 934 221 S975 147 1044 147 S1155 206 1240 134"/>
+    <path opacity="0.32" d="M455 209 C600 209 622 220 735 184 S815 80 847 80 C876 80 868 200 937 217 S979 150 1047 150 S1155 208 1240 139"/>
+    <path opacity="0.30" d="M455 207 C600 207 622 226 735 186 S819 83 851 83 C880 83 869 194 940 213 S983 153 1051 153 S1155 210 1240 145"/>
+    <path opacity="0.29" d="M455 205 C600 205 622 232 735 189 S822 86 854 86 C883 86 870 188 943 209 S986 155 1054 155 S1155 213 1240 151"/>
+    <path opacity="0.27" d="M455 204 C600 204 622 238 735 191 S826 89 858 89 C887 89 871 182 947 204 S990 158 1058 158 S1155 215 1240 156"/>
+    <path opacity="0.26" d="M455 202 C600 202 622 244 735 194 S829 92 861 92 C890 92 872 176 950 200 S994 160 1061 160 S1155 217 1240 162"/>
+    <path opacity="0.24" d="M455 200 C600 200 622 251 735 197 S833 96 865 96 C894 96 873 170 953 196 S998 163 1065 163 S1155 220 1240 168"/>
+    <path opacity="0.23" d="M455 198 C600 198 622 257 735 199 S837 99 869 99 C898 99 873 164 956 192 S1002 166 1068 166 S1155 222 1240 173"/>
+    <path opacity="0.23" d="M455 196 C600 196 622 263 735 202 S840 102 872 102 C901 102 874 158 959 188 S1006 168 1071 168 S1155 224 1240 179"/>
+    <path opacity="0.22" d="M455 195 C600 195 622 269 735 204 S844 105 876 105 C905 105 875 152 963 183 S1010 171 1075 171 S1155 226 1240 184"/>
+    <path opacity="0.21" d="M455 193 C600 193 622 275 735 207 S847 108 879 108 C908 108 876 146 966 179 S1013 173 1078 173 S1155 229 1240 190"/>
+    <path opacity="0.21" d="M455 191 C600 191 622 281 735 209 S851 111 883 111 C912 111 877 140 969 175 S1017 176 1082 176 S1155 231 1240 196"/>
+    <path opacity="0.20" d="M455 189 C600 189 622 288 735 212 S854 115 886 115 C915 115 878 134 972 171 S1021 179 1085 179 S1155 233 1240 201"/>
+    <path opacity="0.20" d="M455 187 C600 187 622 294 735 214 S858 118 890 118 C919 118 879 128 975 167 S1025 181 1089 181 S1155 236 1240 207"/>
+    <path opacity="0.20" d="M455 186 C600 186 622 300 735 217 S861 121 893 121 C922 121 880 123 979 162 S1029 184 1092 184 S1155 238 1240 213"/>
+    <path opacity="0.19" d="M455 184 C600 184 622 306 735 220 S865 124 897 124 C926 124 881 117 982 158 S1033 186 1095 186 S1155 240 1240 218"/>
+    <path opacity="0.19" d="M455 182 C600 182 622 312 735 222 S868 127 900 127 C929 127 882 111 985 154 S1037 189 1099 189 S1155 243 1240 224"/>
+    <path opacity="0.19" d="M455 180 C600 180 622 318 735 225 S872 130 904 130 C933 130 883 105 988 150 S1041 192 1102 192 S1155 245 1240 229"/>
+    <path opacity="0.19" d="M455 178 C600 178 622 325 735 227 S875 134 907 134 C936 134 884 99 991 146 S1044 194 1106 194 S1155 247 1240 235"/>
+    <path opacity="0.19" d="M455 177 C600 177 622 331 735 230 S879 137 911 137 C940 137 885 93 995 141 S1048 197 1109 197 S1155 249 1240 241"/>
+    <path opacity="0.19" d="M455 175 C600 175 622 337 735 232 S882 140 914 140 C943 140 886 87 998 137 S1052 199 1113 199 S1155 252 1240 246"/>
+    <path opacity="0.19" d="M455 173 C600 173 622 343 735 235 S886 143 918 143 C947 143 887 81 1001 133 S1056 202 1116 202 S1155 254 1240 252"/>
+      <use href="#line" stroke-width="4"/>
+      <use href="#line" class="scan" stroke="#f9fbff" stroke-width="4.5" stroke-linecap="round" stroke-dasharray="105 1200" stroke-dashoffset="160"/>
+    </g>
+    <circle cx="812" cy="48" r="17" fill="#45e7ea" opacity=".24"/>
+    <circle cx="812" cy="48" r="7" fill="#f9fbff" stroke="#45e7ea" stroke-width="3"/>
+    <g fill="#f9fbff" font-family="Segoe UI,Arial,Helvetica,sans-serif">
+      <text x="59" y="146" font-size="91" letter-spacing="-4.5" font-weight="700">Codex Pulse</text>
+      <g transform="translate(64 184)">
+        <rect width="418" height="60" rx="17" fill="#0c2868" stroke="#668deb" stroke-opacity=".65"/>
+        <path d="M21 31h10l6-14 9 27 5-15h10" fill="none" stroke="#45e7ea" stroke-linejoin="round" stroke-linecap="round" stroke-width="3.7"/>
+        <path d="M222 17v26m99-26v26" stroke="#668deb"/>
+        <g font-weight="600" font-size="27">
+          <text x="78" y="40" fill="#70f6d9">72.0 <tspan font-size="22">tok/s</tspan></text>
+          <text x="244" y="40">2.2 s</text><text x="343" y="40">61%</text>
+        </g>
+      </g>
+    </g>
+  </g>
+</svg>
