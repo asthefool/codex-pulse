@@ -3,9 +3,11 @@ using A=System.Windows.Automation.AutomationElement;
 namespace CodexPulse;
 
 // 所有位置都按宿主客户区的物理像素记录。只请求几何属性，不读输入框内容。
-record Slot(int Left,int Right,int Center,int HostWidth,int HostHeight,long At);
+record Slot(int Left,int Right,int Center,int HostWidth,int HostHeight,long At,double Scale){
+ public bool Fits(int width,int height,double scale,long now)=>
+    HostWidth==width && HostHeight==height && Scale==scale && now-At<=2400;
+}
 class Composer {
- [DllImport("user32")]static extern bool ClientToScreen(nint h,ref Child.NativePoint p);
  static readonly TreeWalker walk=TreeWalker.RawViewWalker;
  static readonly PropertyCondition editor=new(A.ControlTypeProperty,ControlType.Edit);
  static readonly OrCondition tools=new(new PropertyCondition(A.ControlTypeProperty,ControlType.Button),
@@ -41,12 +43,13 @@ class Composer {
     end=Math.Max(end,r.Right);
   }
   if(best<50*scale)return null;
-  return new((int)Math.Ceiling(left+9*scale),(int)Math.Floor(right-6*scale),(int)Math.Round(cy),width,height,Environment.TickCount64);
+  return new((int)Math.Ceiling(left+9*scale),(int)Math.Floor(right-6*scale),(int)Math.Round(cy),width,height,Environment.TickCount64,scale);
  }
  Slot? Read(nint h){
+  uint dpi=Host.GetDpiForWindow(h);
   if(!Child.GetClientRect(h,out var area))return null;
   Child.NativePoint origin=new();
-  if(!ClientToScreen(h,ref origin))return null;
+  if(!Child.ClientToScreen(h,ref origin))return null;
   var ms=Environment.TickCount64;
   if(body==null || ms>refresh){body=FindBody(h);refresh=ms+6500;}
   if(body==null)return null;
@@ -62,7 +65,9 @@ class Composer {
     if(!r.IsEmpty){r.Offset(-origin.X,-origin.Y);rects.Add(r);}
    }
   }
-  return Locate(bounds,rects.ToArray(),Host.GetDpiForWindow(h)/96d,area.Right,area.Bottom);
+  // UIA 读取期间可能已跨屏，不能用新 DPI 解释上一块屏幕的坐标。
+  if(dpi==0 || dpi!=Host.GetDpiForWindow(h))return null;
+  return Locate(bounds,rects.ToArray(),dpi/96d,area.Right,area.Bottom);
  }
  readonly SemaphoreSlim wake=new(0,1);
  // 只在用户从启动页主动连接时预检。UIA 查询可能等待桌面端响应，不能阻塞启动页。

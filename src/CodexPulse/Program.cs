@@ -3,6 +3,22 @@ using System.Windows.Threading;
 using System.Windows.Media.Imaging;
 using static CodexPulse.UI;
 namespace CodexPulse;
+// --welcome 必须能独立唤回启动页，即使状态栏本身完全不可见。
+sealed record MonitorSignals(EventWaitHandle Open, EventWaitHandle Stop, EventWaitHandle Setup)
+{
+    public void ShowSetup() => Welcome.Show(Application.Current, this);
+    public bool Attach((int pid, nint handle) host, bool? overlay, bool details=false)
+    {
+        var monitor = new Embedded(this, details, null);
+        try { monitor.Start(host, overlay); return true; }
+        catch (Exception error)
+        {
+            monitor.Detach();
+            System.Diagnostics.Debug.WriteLine(error);
+            return false;
+        }
+    }
+}
 static class Program
 {
     public static readonly FontFamily Font = new("Segoe UI, Microsoft YaHei UI");
@@ -55,41 +71,46 @@ static class Program
                 Render(frame, directory.FullName);
                 return 0;
             }
-            string? embedTarget = args.Length == 2 && args[0] == "--embed-test" ? args[1] : null;
+            string? embedTarget = args is ["--embed-test" or "--overlay-test", var target] ? target : null;
             if (embedTarget == null && args is not ([] or ["--details"] or ["--follow"] or ["--welcome"]))
                 return 2;
             string instance = embedTarget == null ? "022" : $"EmbedTest.{Environment.ProcessId}";
             using var mutex = new Mutex(true, $@"Local\CodexPulse.Desktop.{instance}", out bool first);
             using var signal = new EventWaitHandle(false, EventResetMode.AutoReset, $@"Local\CodexPulse.Open.{instance}");
-            if (!first) { if(!args.Contains("--follow"))signal.Set(); return 0; }
+            string setupName = $@"Local\CodexPulse.Setup.{instance}";
+            if (!first)
+            {
+                if (args is ["--welcome"])
+                {
+                    if (!EventWaitHandle.TryOpenExisting(setupName, out var active))
+                    {
+                        MessageBox.Show("请先退出旧版 Codex Pulse，再打开启动页。可运行 CodexPulse.exe --exit。", "Codex Pulse");
+                        return 2;
+                    }
+                    using (active) active.Set();
+                }
+                else if (!args.Contains("--follow")) signal.Set();
+                return 0;
+            }
             var a = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
             using var stop=new EventWaitHandle(false,EventResetMode.AutoReset,$@"Local\CodexPulse.Stop.{instance}");
+            using var setup=new EventWaitHandle(false,EventResetMode.AutoReset,setupName);
+            var signals = new MonitorSignals(signal, stop, setup);
             if(args.Contains("--follow")){
-                Embedded.Follow(signal,stop);
+                Embedded.Follow(signals);
                 a.Run();return 0;
             }
             if (embedTarget != null)
             {
-                var test = new Embedded(signal, stop, false, embedTarget);
-                test.Start();
+                var test = new Embedded(signals, false, embedTarget);
+                test.Start(overlay:args[0]=="--overlay-test");
                 return a.Run();
-            }
-            bool Attach((int pid, nint handle) host)
-            {
-                var monitor = new Embedded(signal, stop, args.Contains("--details"), null);
-                try { monitor.Start(host); return true; }
-                catch (Exception error)
-                {
-                    monitor.Detach();
-                    System.Diagnostics.Debug.WriteLine(error);
-                    return false;
-                }
             }
             var found = Host.Find();
             if (args is ["--welcome"] || found.handle == 0 ||
                 (args.Length == 0 && (!Preferences.Load().Saved || Host.IsIconic(found.handle))) ||
-                !Attach(found))
-                Welcome.Show(a, Attach, stop, signal);
+                !signals.Attach(found, null, args.Contains("--details")))
+                signals.ShowSetup();
             return a.Run();
         }
         catch (Exception e)

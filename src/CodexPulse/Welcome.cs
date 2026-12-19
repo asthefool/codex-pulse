@@ -1,4 +1,5 @@
 using System.Windows.Automation;
+using System.Windows.Interop;
 using System.Windows.Threading;
 using static CodexPulse.UI;
 using Shape = System.Windows.Shapes.Path;
@@ -14,7 +15,9 @@ sealed class Welcome : StackPanel
     internal const double PanelWidth = 474;
     internal static string Version => typeof(Welcome).Assembly.GetName().Version!.ToString(3);
 
-    internal Welcome(Action start, Action demo, Action local)
+    internal bool Overlay { get; private set; }
+    readonly PanelSettings.Switch compatibility;
+    internal Welcome(Action start, Action demo, Action local, bool overlay=false)
     {
         Background = B(Surface);
         Width = PanelWidth;
@@ -36,6 +39,15 @@ sealed class Welcome : StackPanel
         body.Children.Add(Gap(18));
         body.Children.Add(new Border { Background = B(Line), Height = 1 });
         body.Children.Add(Gap(14));
+        Overlay = overlay;
+        compatibility = new PanelSettings.Switch("兼容显示", ToggleOverlay);
+        compatibility.Set(Overlay);
+        compatibility.Control.VerticalAlignment = VerticalAlignment.Center;
+        body.Children.Add(Pair(Stack(H("兼容显示"), Gap(4),
+            T("如果状态栏不可见，开启后将用浮层显示。", 12, Muted)), compatibility.Control));
+        body.Children.Add(Gap(14));
+        body.Children.Add(new Border { Background = B(Line), Height = 1 });
+        body.Children.Add(Gap(12));
         var info = T("只读本机 Codex 会话、日志和可选的 codex-lb 计时。\n实时估速会在本地读取可见回复，可在设置中关闭。", 12, Muted);
         info.TextWrapping = TextWrapping.Wrap;
         info.LineHeight = 20;
@@ -49,6 +61,12 @@ sealed class Welcome : StackPanel
         history.ToolTip = "独立窗口查看这台电脑上的会话，无需启动 Codex。";
         body.Children.Add(Cells((-1, preview), (8, Gap(1)), (-1, history), (8, Gap(1)), (-1.3, connect)));
         SetState(0);
+    }
+
+    void ToggleOverlay()
+    {
+        Overlay = !Overlay;
+        compatibility.Set(Overlay);
     }
 
     static Border Mark()
@@ -115,10 +133,10 @@ sealed class Welcome : StackPanel
         connect.Content = status is 3 or 5 ? "重新连接" : "连接 Codex";
     }
 
-    public static void Show(Application app, Func<(int, nint), bool> attach, EventWaitHandle stop, EventWaitHandle signal)
+    public static void Show(Application app, MonitorSignals signals)
     {
-        var theme = Preferences.Load().Theme;
-        Dark = IsDark(theme);
+        var prefs = Preferences.Load();
+        Dark = IsDark(prefs.Theme);
         var window = new Window {
             Title = "Codex Pulse", WindowStartupLocation = WindowStartupLocation.CenterScreen,
             SizeToContent = SizeToContent.WidthAndHeight, ResizeMode = ResizeMode.CanMinimize,
@@ -130,15 +148,20 @@ sealed class Welcome : StackPanel
         Window? preview = null;
         nint lastHost = 0;
         Welcome? panel = null;
+        static void Reveal(Window target)
+        {
+            if (target.WindowState == WindowState.Minimized) target.WindowState = WindowState.Normal;
+            // 信号由另一进程发来，Windows 可能拒绝切换前台。只提升普通窗口层级，不设全局置顶。
+            if (!target.Activate())
+                Host.SetWindowPos(new WindowInteropHelper(target).Handle, 0, 0, 0, 0, 0, 0x13);
+        }
         async void Refresh(bool launch)
         {
             if (!window.IsVisible) return;
-            if (stop.WaitOne(0)) { window.Close(); return; }
-            if (signal.WaitOne(0))
+            if (signals.Stop.WaitOne(0)) { window.Close(); return; }
+            if (signals.Setup.WaitOne(0) || signals.Open.WaitOne(0))
             {
-                var target = preview ?? window;
-                if (target.WindowState == WindowState.Minimized) target.WindowState = WindowState.Normal;
-                target.Activate();
+                Reveal(preview ?? window);
             }
             if (preview != null || locating) return;
             var host = Host.Find();
@@ -153,7 +176,7 @@ sealed class Welcome : StackPanel
                 locating = false;
                 if (!window.IsVisible || preview != null) return;
                 if (Host.Find() != host || Host.IsIconic(host.handle)) { Refresh(false); return; }
-                if (ready && attach(host)) { connected = true; window.Close(); return; }
+                if (ready && signals.Attach(host, panel.Overlay)) { connected = true; window.Close(); return; }
                 current = ready ? 3 : 5;
             }
             if (status != current) panel!.SetState(status = current);
@@ -168,12 +191,13 @@ sealed class Welcome : StackPanel
             Dark = original;
             Refresh(false);
         }
-        panel = new(() => Refresh(true), () => Preview(true), () => Preview(false));
+        panel = new(() => Refresh(true), () => Preview(true), () => Preview(false), prefs.Overlay);
         window.Content = panel;
         window.KeyDown += (_, e) => { if (e.Key == Key.Escape) window.Close(); };
         window.Closed += (_, _) => { timer.Stop(); if (!connected) app.Shutdown(); };
         timer.Tick += (_, _) => Refresh(false);
         window.Show();
+        Reveal(window);
         Refresh(false);
         if (window.IsVisible) timer.Start();
     }

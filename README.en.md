@@ -5,9 +5,9 @@
 <p align="center"><strong>Watch speed, latency and context beside the Codex composer. Click to trace each request.</strong></p>
 
 <p align="center">
-  <a href="https://github.com/asthefool/codex-pulse/releases/download/v0.3.0/CodexPulse-0.3.0-win-x64.zip"><strong>↓ Download for Windows · v0.3.0</strong></a><br>
-  <a href="https://github.com/asthefool/codex-pulse/releases/tag/v0.3.0">Release notes</a> ·
-  <a href="https://github.com/asthefool/codex-pulse/releases/download/v0.3.0/SHA256SUMS.txt">SHA-256</a> ·
+  <a href="https://github.com/asthefool/codex-pulse/releases/download/v0.3.1/CodexPulse-0.3.1-win-x64.zip"><strong>↓ Download for Windows · v0.3.1</strong></a><br>
+  <a href="https://github.com/asthefool/codex-pulse/releases/tag/v0.3.1">Release notes</a> ·
+  <a href="https://github.com/asthefool/codex-pulse/releases/download/v0.3.1/SHA256SUMS.txt">SHA-256</a> ·
   <a href="README.md">简体中文</a>
 </p>
 
@@ -43,7 +43,7 @@ Cost estimates use built-in API rates and may differ from subscription billing. 
 
 Codex Pulse is an independent **Windows 11 x64** tool, unaffiliated with OpenAI. The interface is in **Simplified Chinese**. All processing is local. No API key is required.
 
-1. Download [`CodexPulse-0.3.0-win-x64.zip`](https://github.com/asthefool/codex-pulse/releases/download/v0.3.0/CodexPulse-0.3.0-win-x64.zip) and check its SHA-256 against [SHA256SUMS.txt](https://github.com/asthefool/codex-pulse/releases/download/v0.3.0/SHA256SUMS.txt). The executable is unsigned. Verify the source before running it.
+1. Download [`CodexPulse-0.3.1-win-x64.zip`](https://github.com/asthefool/codex-pulse/releases/download/v0.3.1/CodexPulse-0.3.1-win-x64.zip) and check its SHA-256 against [SHA256SUMS.txt](https://github.com/asthefool/codex-pulse/releases/download/v0.3.1/SHA256SUMS.txt). The executable is unsigned. Verify the source before running it.
 2. Extract the whole folder to a user-writable location. Launch `CodexPulse.exe` as a regular user. The portable build includes the .NET desktop runtime.
 3. Choose **体验演示** for a synthetic demo, **本地记录** for local history or **连接 Codex** to attach to an open local chat. In an attached session, drag the bar horizontally to reposition it. Right-click it for settings or to exit.
 
@@ -51,13 +51,17 @@ Codex Pulse is an independent **Windows 11 x64** tool, unaffiliated with OpenAI.
   <img src="assets/welcome.png" width="474" alt="First launch with demo, history and connect options">
 </p>
 
-Exit the old version before upgrading. Keep `preferences.json` beside the new executable to retain settings. The app creates no startup task. To remove it, exit the app and remove its folder.
+**Connected but the bar is invisible?** Run `.\CodexPulse.exe --welcome` in PowerShell from the extracted folder, enable **兼容显示** (compatibility mode) and click **连接 Codex**. This works even when the v0.3.1 monitor is already running.
+
+The default is an embedded bar. Compatibility mode uses an overlay owned by Codex for both the bar and the panel. It hides when Codex is minimized or another app takes focus. A successful connection saves your choice. Changes in **设置** apply on the next connection.
+
+Exit the old version before upgrading. If its bar is missing, run `.\CodexPulse.exe --exit`. Keep `preferences.json` beside the new executable to retain settings. The app creates no startup task. To remove it, exit the app and remove its folder.
 
 | Option | Purpose |
 | --- | --- |
 | `--demo` | Explore sample data without reading real sessions. |
 | `--window` | Browse local sessions without launching Codex. Standalone settings last until the window closes. |
-| `--welcome` | Show the startup guide when no monitor is running. |
+| `--welcome` | Open setup. A running v0.3.1 monitor disconnects and returns to setup. |
 | `--follow` | Wait up to 60 seconds for the desktop window. |
 | `--details` | Request the embedded dashboard after the composer is available. |
 | `--exit` | Ask the embedded instance or welcome screen to exit. |
@@ -113,5 +117,7 @@ pwsh -File ./scripts/package.ps1
 The [packaging script](scripts/package.ps1) builds from an extracted source archive, verifies both ZIPs and runs the portable executable's offline self-test. The first publish restores runtime packs from NuGet. Outputs appear in `artifacts/release-*/dist/`. Update the allowlist when adding source files or public assets. [Windows CI](.github/workflows/ci.yml) runs the same script.
 
 ## License
+
+Thanks to [fei142982-a11y in issue #1](https://github.com/asthefool/codex-pulse/issues/1) for reproduction steps, comparison screenshots and the overlay approach.
 
 [MIT](LICENSE) © Codex Pulse contributors. Retain the licenses for [Google Sans Flex](src/CodexPulse/GoogleSansFlex-OFL.txt) and [tiktoken](src/CodexPulse/tiktoken-LICENSE.txt). The portable archive also includes .NET notices in `licenses/`. See [credits and resources](README.md#许可与致谢).

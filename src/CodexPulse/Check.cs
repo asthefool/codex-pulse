@@ -412,13 +412,17 @@ static class Check
         Require(strip.Children.Count==p.Slots.Count,"状态栏预览完整显示六项");
         Click("悬停预览");Click("实时估算输出速度");Click("重置位置");
         Require(!p.Preview && !p.LiveText && p.ComposerOffset==0 && writes==10,"预览、估速和位置恢复");
+        Click("兼容显示");
+        Require(p.Overlay && Preferences.Parse(JsonSerializer.Serialize(p)).Overlay && writes==11,"兼容显示保存并能重新加载");
+        Click("兼容显示");
+        Require(!p.Overlay && writes==12,"恢复默认嵌入模式");
         foreach(double scale in new[]{1d,1.25,1.5,2}){
             var dashboard=new Panels(p,()=>{},()=>{}){Tab=4}.Dashboard(new("",[],0,""));
             var root=new Border{Child=Motion.Frame(dashboard),UseLayoutRounding=true};
             VisualTreeHelper.SetRootDpi(root,new DpiScale(scale,scale));
             var size=new Size(Panels.Width,Panels.Height);
             root.Measure(size);root.Arrange(new Rect(size));root.UpdateLayout();
-            Require(Panels.Viewer(dashboard).ScrollableHeight<.01,"设置常规高度一屏显示");
+            Require(Panels.Viewer(dashboard).ScrollableHeight<.01,$"设置常规高度一屏显示 {scale} 额外高度 {Panels.Viewer(dashboard).ScrollableHeight}");
         }
     }
 
@@ -502,6 +506,9 @@ static class Check
     {
         int chosen=0;
         var welcome=new Welcome(()=>chosen=1,()=>chosen=2,()=>chosen=3);
+        Require(!welcome.Overlay,"首次连接默认使用子窗口");
+        var compatible=new Welcome(()=>{},()=>{},()=>{},true);
+        Require(compatible.Overlay,"启动页沿用兼容模式偏好");
         var buttons=((Grid)((StackPanel)welcome.Children[0]).Children[^1]).Children.OfType<Button>().ToArray();
         Require(buttons.Length==3,"启动页提供演示、本地记录和连接");
         foreach(int state in new[]{0,1,2,4,5,3,2}){
@@ -541,7 +548,7 @@ static class Check
         Require(rejected,"非绝对的自定义目录不回退到用户默认会话");
         var restored=Preferences.Parse("""{"Theme":"other","Slots":["速度","速度","无效",null,"首字"],"ComposerOffset":-5,"LastTab":99}""");
         Require(restored.Theme=="自动" && restored.Slots.SequenceEqual(["速度","首字"]) &&
-            restored.ComposerOffset==0 && restored.LastTab==0,"校正异常偏好且保留有效顺序");
+            restored.ComposerOffset==0 && restored.LastTab==0 && !restored.Overlay,"旧偏好仍使用嵌入模式，校正异常值且保留顺序");
         Require(Preferences.Parse("""{"Slots":null}""").Slots.Count==3,"空白偏好回退到默认值");
         var sample=Demo.Create();
         var simulated=new CallIndex(sample.Current!,sample);
@@ -630,6 +637,11 @@ static class Check
         var slot=Composer.Locate(bounds,row,1.25,1920,1084);
         Require(slot is {Left:870, Right:1372, Center:1038},"避开原生圆环与权限按钮");
         long measured=slot!.At;
+        Require(slot.Fits(1920,1084,1.25,measured) && !slot.Fits(1920,1084,1.5,measured) &&
+            !slot.Fits(1920,1084,1.25,measured+2401),"同尺寸跨屏或定位过期时不复用旧坐标");
+        var highDpi=Composer.Locate(new Rect(0,0,900,90),[new(12,35,90,42),new(824,35,54,42)],1.5,960,600);
+        Require(highDpi is {Left:116,Right:815,Center:56} && highDpi.Fits(960,600,1.5,measured+100),
+            "150% 缩放下按客户区物理像素避让工具栏");
         Require(Embedded.ResizeAnchor(slot,1410,840,measured+200) is {Left:360,Right:862,Center:794} &&
             Embedded.ResizeAnchor(slot,1920,1084,measured+200)==null &&
             Embedded.ResizeAnchor(slot,1410,840,measured+901)==null,"只在调整窗口期间短暂保留面板的右下角定位");

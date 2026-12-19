@@ -13,7 +13,7 @@ sealed class PanelSettings : StackPanel
     readonly TextBlock count=T("",12,Accent,true), hint=T("按点选顺序显示，再点一次移除",12,Muted);
     readonly TextBlock warning=T("偏好未保存，仅本次有效",12,Amber);
     readonly List<(string key,Border choice)> choices=[];
-    readonly Switch hover,live;
+    readonly Switch hover,live,overlay;
     readonly Border reset;
     string? lastTheme;
     string[] selected=[];
@@ -53,8 +53,11 @@ sealed class PanelSettings : StackPanel
         }
         var fit=new Viewbox{Child=preview,StretchDirection=StretchDirection.DownOnly,Height=25,
             HorizontalAlignment=HorizontalAlignment.Right};
-        var example=Cells((0,T("排列预览",12,Muted)),(10,Gap(1)),(-1,fit));
-        example.ToolTip="使用当前聊天的数值。输入框空间不足时，状态栏会隐藏放不下的指标。";
+        reset=Btn("重置位置",()=>{prefs.ComposerOffset=0;change(double.NaN);},true);
+        reset.VerticalAlignment=VerticalAlignment.Center;
+        reset.ToolTip="左右拖动状态栏调整位置，右键打开菜单。";
+        var example=Cells((0,T("排列预览",12,Muted)),(10,Gap(1)),(-1,fit),(14,Gap(1)),(0,reset));
+        fit.ToolTip="使用当前聊天的数值。输入框空间不足时，状态栏会隐藏放不下的指标。";
         var metrics=Stack(Pair(Row(title,Gap(8),count),hint),Gap(9),options,Gap(7),example);
         if(!localOnly){
             Children.Add(Card(metrics,14));
@@ -63,18 +66,20 @@ sealed class PanelSettings : StackPanel
 
         hover=new Switch("悬停预览",()=>{prefs.Preview=!prefs.Preview;change(double.NaN);});
         live=new Switch("实时估算输出速度",()=>{prefs.LiveText=!prefs.LiveText;change(double.NaN);});
-        reset=Btn("重置位置",()=>{prefs.ComposerOffset=0;change(double.NaN);},true);
-        reset.VerticalAlignment=VerticalAlignment.Center;
+        overlay=new Switch("兼容显示",()=>{prefs.Overlay=!prefs.Overlay;change(double.NaN);});
         static Grid Setting(string title,string help,FrameworkElement control){
             var text=Stack(H(title),Gap(3),T(help,12,Muted));
             text.VerticalAlignment=VerticalAlignment.Center;
             var line=Pair(text,control);
-            line.Height=56;
+            line.Height=54;
             return line;
         }
         var actions=Stack(Setting("悬停预览","悬停在状态栏数值上，查看速度、首字延迟或上下文。",hover.Control),
-            RuleLine(),Setting("实时估算输出速度","在本地对可见正文分词，输出结束后按 Codex 记录校正。",live.Control),
-            RuleLine(),Setting("状态栏位置","左右拖动调整位置，右键打开菜单。",reset));
+            RuleLine(),Setting("实时估算输出速度","在本地对可见正文分词，输出结束后按 Codex 记录校正。",live.Control));
+        if(!localOnly){
+            actions.Children.Add(RuleLine());
+            actions.Children.Add(Setting("兼容显示",standalone?"演示中仅预览开关，实际连接请在启动页选择。":"状态栏不可见时改用浮层，重新连接后生效。",overlay.Control));
+        }
         if(localOnly){
             var guide=Stack(Heading("M2 2 H14 V14 H2 Z M2 6 H14 M6 6 V14","本地记录"),Gap(12),
                 H("会话来自哪里？"),Gap(4),
@@ -152,12 +157,12 @@ sealed class PanelSettings : StackPanel
         }
         reset.IsEnabled=prefs.ComposerOffset!=0;
         reset.Opacity=reset.IsEnabled?1:.65;
-        hover.Set(prefs.Preview);live.Set(prefs.LiveText);
+        hover.Set(prefs.Preview);live.Set(prefs.LiveText);overlay.Set(prefs.Overlay);
         warning.Visibility=failed?Visibility.Visible:Visibility.Collapsed;
         Preview(current,stream);
     }
 
-    sealed class Switch
+    internal sealed class Switch
     {
         readonly TranslateTransform slide=new();
         readonly Border track;

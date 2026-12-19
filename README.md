@@ -5,9 +5,9 @@
 <p align="center"><strong>在 Codex 输入框旁看速度、首字延迟和上下文占用。点开状态栏，追到每一次调用。</strong></p>
 
 <p align="center">
-  <a href="https://github.com/asthefool/codex-pulse/releases/download/v0.3.0/CodexPulse-0.3.0-win-x64.zip"><strong>↓ 下载 Windows 便携版 · v0.3.0</strong></a><br>
-  <a href="https://github.com/asthefool/codex-pulse/releases/tag/v0.3.0">版本说明</a> ·
-  <a href="https://github.com/asthefool/codex-pulse/releases/download/v0.3.0/SHA256SUMS.txt">SHA-256</a> ·
+  <a href="https://github.com/asthefool/codex-pulse/releases/download/v0.3.1/CodexPulse-0.3.1-win-x64.zip"><strong>↓ 下载 Windows 便携版 · v0.3.1</strong></a><br>
+  <a href="https://github.com/asthefool/codex-pulse/releases/tag/v0.3.1">版本说明</a> ·
+  <a href="https://github.com/asthefool/codex-pulse/releases/download/v0.3.1/SHA256SUMS.txt">SHA-256</a> ·
   <a href="README.en.md">English</a>
 </p>
 
@@ -43,7 +43,7 @@
 
 Codex Pulse 是面向 **Windows 11 x64** 的非官方工具，与 OpenAI 无隶属关系。界面为简体中文，数据在本地处理，无需 API 密钥。
 
-1. 下载 [`CodexPulse-0.3.0-win-x64.zip`](https://github.com/asthefool/codex-pulse/releases/download/v0.3.0/CodexPulse-0.3.0-win-x64.zip)，核对同一版本的 [SHA256SUMS.txt](https://github.com/asthefool/codex-pulse/releases/download/v0.3.0/SHA256SUMS.txt)。便携包已包含 .NET 桌面运行时。程序未签名，运行前请确认来源可信。
+1. 下载 [`CodexPulse-0.3.1-win-x64.zip`](https://github.com/asthefool/codex-pulse/releases/download/v0.3.1/CodexPulse-0.3.1-win-x64.zip)，核对同一版本的 [SHA256SUMS.txt](https://github.com/asthefool/codex-pulse/releases/download/v0.3.1/SHA256SUMS.txt)。便携包已包含 .NET 桌面运行时。程序未签名，运行前请确认来源可信。
 2. 将整个压缩包解压到个人可写目录，双击 `CodexPulse.exe`。使用普通用户权限即可。
 3. 首次打开时，可以先用「体验演示」熟悉操作。已有记录可选「本地记录」。想看实时数据，请打开 Codex 桌面端的本地聊天，再点「连接 Codex」。
 
@@ -53,7 +53,11 @@ Codex Pulse 是面向 **Windows 11 x64** 的非官方工具，与 OpenAI 无隶�
 
 连接后，鼠标悬停在状态栏数值上可看趋势，单击可展开面板。左右拖动能调整位置，右键可进入设置或退出。在设置中按点选顺序排列 1 至 6 个指标，输入框较窄时会优先保留前面的指标。
 
-更新前请先退出旧版。解压新版并保留原来的 `preferences.json` 即可沿用偏好。程序不会创建自启动任务。卸载时先退出程序，再移除便携目录即可。
+**连接后仍看不到状态栏？** 在解压目录打开 PowerShell，运行 `.\CodexPulse.exe --welcome`，开启「兼容显示」，再点「连接 Codex」。即使状态栏不可见，v0.3.1 也能用这条命令返回启动页。
+
+默认使用嵌入模式。兼容模式把状态栏和详情放在跟随 Codex 的浮层上，切到其他应用或最小化时隐藏。连接成功后记住选择。在面板「设置」里更改时，下次连接生效。
+
+升级前请先退出旧版。若找不到旧版状态栏，运行 `.\CodexPulse.exe --exit`。解压新版并保留原来的 `preferences.json` 即可沿用偏好。程序不会创建自启动任务。卸载时先退出程序，再移除便携目录即可。
 
 ## 从一轮追到一步
 
@@ -100,7 +104,7 @@ Codex Pulse 是面向 **Windows 11 x64** 的非官方工具，与 OpenAI 无隶�
 | --- | --- |
 | `--demo` | 独立演示，使用模拟数据，不读取真实会话。 |
 | `--window` | 打开独立的本地记录窗口，无需启动 Codex。独立窗口中的设置仅本次有效。 |
-| `--welcome` | 打开首次使用引导。如有嵌入实例，请先退出。 |
+| `--welcome` | 打开启动页。运行中的 v0.3.1 会断开当前连接，返回启动页。 |
 | `--follow` | 等待 Codex 窗口出现，最长 60 秒，适合已有的启动脚本。 |
 | `--details` | 请求在输入框就绪后展开详情。 |
 | `--exit` | 通知嵌入监控器或启动页退出。独立窗口用右上角关闭。 |
@@ -130,6 +134,8 @@ pwsh -File ./scripts/package.ps1
 ## 许可与致谢
 
 项目代码按 [MIT](LICENSE) 授权，署名 Codex Pulse contributors。再分发时请保留对应许可。
+
+感谢 [fei142982-a11y 在 Issue #1](https://github.com/asthefool/codex-pulse/issues/1) 提供状态栏不可见的复现步骤、对照截图和浮层修复思路。
 
 - [Google Sans Flex](https://github.com/googlefonts/googlesans-flex) 随应用加载，附 [SIL Open Font License 1.1](src/CodexPulse/GoogleSansFlex-OFL.txt)。
 - 离线分词使用 OpenAI 的 [o200k_base 词表](https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken)，校验值见 [tiktoken 编码定义](https://github.com/openai/tiktoken/blob/main/tiktoken_ext/openai_public.py)，附 [tiktoken 许可](src/CodexPulse/tiktoken-LICENSE.txt)。

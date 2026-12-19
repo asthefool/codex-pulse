@@ -47,6 +47,7 @@ class Preferences
     public string Theme { get; set; } = "自动";
     public List<string> Slots { get; set; } = ["速度", "首字", "上下文"];
     public bool Preview { get; set; } = true;
+    public bool Overlay { get; set; }
     public int ComposerOffset { get; set; }
     public bool LiveText { get; set; } = true;
     public int LastTab { get; set; }

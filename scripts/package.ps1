@@ -124,6 +124,8 @@ Codex Pulse $version  |  Windows 11 x64
 解压到个人可写目录，双击 CodexPulse.exe。程序已包含 .NET 桌面运行时。
 首次打开可体验模拟数据、查看本机记录，或连接到已打开的 Codex 本地聊天。
 点击输入框旁的状态栏查看详情，右键退出。重启前请先退出旧版。
+旧版状态栏不可见时，先运行 .\CodexPulse.exe --exit 退出旧版。
+在新版目录运行 .\CodexPulse.exe --welcome，开启「兼容显示」，再点「连接 Codex」。
 实时估速会在本地读取可见回复，可在设置中关闭。费用按内置 API 价格估算。
 程序仅读取本机记录，不上传数据。请勿公开偏好文件、诊断报告或真实会话截图。
 
@@ -131,6 +133,7 @@ Extract the entire folder to a user-writable location and run CodexPulse.exe.
 The UI is in Simplified Chinese. No separate .NET installation is required.
 Use --demo for synthetic data, --window for local history, or --welcome for setup.
 Right-click the status bar to exit the embedded monitor, or run CodexPulse.exe --exit.
+If the bar is invisible, run .\CodexPulse.exe --welcome, enable 兼容显示 and click 连接 Codex.
 The app reads local data only. Live speed estimation reads visible replies in memory.
 Prices are estimates. This unsigned community project is independent of OpenAI.
 

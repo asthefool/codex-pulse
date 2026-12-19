@@ -4,7 +4,8 @@ using static CodexPulse.UI;
 namespace CodexPulse;
 
 sealed class Child:IDisposable {
- [DllImport("user32")]internal static extern nint GetParent(nint h);
+ [DllImport("user32")]internal static extern nint GetWindow(nint h,int command);
+ [DllImport("user32")]internal static extern bool ClientToScreen(nint h,ref NativePoint p);
  [DllImport("user32")]internal static extern bool IsWindow(nint h);
  [DllImport("user32")]internal static extern bool GetClientRect(nint h,out Host.Rect r);
  [DllImport("user32")]static extern nint GetWindowDpiAwarenessContext(nint h);
@@ -29,7 +30,7 @@ sealed class Child:IDisposable {
  }
  nint buffer;
  internal void Raise(){
-  if(Visible && IsWindow(Handle))Host.SetWindowPos(Handle,0,0,0,0,0,0x53);
+  if(Visible && IsWindow(Handle))Host.SetWindowPos(Handle,0,0,0,0,0,0x53|0x200);
  }
  readonly HwndSource source;
  public nint Handle=>source.IsDisposed?0:source.Handle;
@@ -38,11 +39,20 @@ sealed class Child:IDisposable {
  public bool Inside=>Root.IsMouseOver;
  public int Left,Top,Width,Height;
  public static bool Compatible(nint parent)=>GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext())==GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(parent));
- public Child(nint parent,string name){
+ readonly nint host;
+ readonly bool overlay;
+ NativePoint lastPosition;
+ // GetParent 对子窗口和有所有者的弹窗都会返回宿主，需分别验证两种关系。
+ internal bool Attached=>overlay ? GetWindow(Handle,4)==host && Host.GetAncestor(Handle,2)==Handle
+                                 : Host.GetAncestor(Handle,1)==host;
+ public Child(nint parent,string name,bool useOverlay){
+  host=parent;overlay=useOverlay;
   if(!Compatible(parent))throw new InvalidOperationException("宿主 DPI 模式不匹配，已跳过挂载");
-  // 创建自己的子窗口，不更改宿主的样式或父子关系。
+  // 兼容模式使用宿主拥有的工具窗口。不激活、不全局置顶，也不修改宿主。
+  const int child=0x40000000,popup=unchecked((int)0x80000000),clip=0x06000000;
+  const int noActivate=0x08000000,toolWindow=0x80;
   var param=new HwndSourceParameters("Codex Pulse · "+name,20,20){
-   ParentWindow=parent,WindowStyle=0x46000000,ExtendedWindowStyle=0x08000000,
+   ParentWindow=parent,WindowStyle=clip|(overlay?popup:child),ExtendedWindowStyle=noActivate|(overlay?toolWindow:0),
    // Codex 的合成层会遮住普通子窗口，必须使用分层表面，避免控件不可见却仍能命中鼠标。
    UsesPerPixelTransparency=true,TreatAsInputRoot=true,AcquireHwndFocusInMenuMode=false
   };
@@ -51,9 +61,9 @@ sealed class Child:IDisposable {
   System.Windows.Documents.TextElement.SetFontFamily(Root,Program.Font);
   Root.UseLayoutRounding=true;Root.SnapsToDevicePixels=true;
   source.RootVisual=Root;
-  if(GetParent(Handle)!=parent){
+  if(!Attached){
    source.Dispose();
-   throw new InvalidOperationException("子控件父窗口验证失败");
+   throw new InvalidOperationException("状态栏或面板的宿主关系验证失败");
   }
   buffer=Marshal.AllocHGlobal(128);
  }
@@ -70,10 +80,17 @@ sealed class Child:IDisposable {
  }
  public void Move(int left,int top,int width,int height,int radius){
   if(width<=0 || height<=0 || source.IsDisposed)return;
-  if(Visible && Left==left && Top==top && Width==width && Height==height)return;
+  // 布局和拖动始终使用客户区像素。只在提交给浮层窗口时转换到虚拟桌面坐标。
+  NativePoint pos=new(){X=left,Y=top};
+  if(overlay && !ClientToScreen(host,ref pos)){Hide();return;}
+  if(Visible && Left==left && Top==top && Width==width && Height==height &&
+     pos.X==lastPosition.X && pos.Y==lastPosition.Y)return;
   bool resize=Width!=width || Height!=height;
+  const int noActivate=0x10,show=0x40,noOwnerZOrder=0x200,noZOrder=4;
+  if(!Host.SetWindowPos(Handle,0,pos.X,pos.Y,width,height,
+     noActivate|show|noOwnerZOrder|(overlay && Visible?noZOrder:0))){Hide();return;}
+  lastPosition=pos;
   Left=left;Top=top;Width=width;Height=height;
-  Host.SetWindowPos(Handle,0,left,top,width,height,0x10|0x40);
   if(resize){
    nint region=CreateRoundRectRgn(0,0,width+1,height+1,radius*2,radius*2);
    if(region!=0 && SetWindowRgn(Handle,region,true)==0)DeleteObject(region);
@@ -87,9 +104,9 @@ sealed class Child:IDisposable {
  }
 }
 
-class Embedded(EventWaitHandle signal,EventWaitHandle stop, bool open,string? test,Action? waitForHost=null) {
+class Embedded(MonitorSignals signals, bool open,string? test,Action? waitForHost=null) {
  // 应用启动事件早于窗口创建。第一次最多等一分钟，窗口重建只留两秒。
- public static void Follow(EventWaitHandle signal,EventWaitHandle stop){
+ public static void Follow(MonitorSignals signals){
   var retry=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(400)};
   long deadline=Environment.TickCount64+60000;
   void Wait()=>retry.Start();
@@ -98,13 +115,14 @@ class Embedded(EventWaitHandle signal,EventWaitHandle stop, bool open,string? te
    Wait();
   }
   void Attach(){
-   if(stop.WaitOne(0) || Environment.TickCount64>=deadline){
+   if(signals.Setup.WaitOne(0)){retry.Stop();signals.ShowSetup();return;}
+   if(signals.Stop.WaitOne(0) || Environment.TickCount64>=deadline){
     retry.Stop();Application.Current.Shutdown();return;
    }
    var found=Host.Find();
    if(found.handle==0 || !Child.IsWindow(found.handle)){Wait();return;}
    retry.Stop();
-   var next=new Embedded(signal,stop,false,null,WindowLost);
+   var next=new Embedded(signals,false,null,WindowLost);
    try{next.Start(found);}
    catch(Exception e){
     next.Detach();
@@ -121,6 +139,7 @@ class Embedded(EventWaitHandle signal,EventWaitHandle stop, bool open,string? te
  int available=-1;
  long dismiss;
  readonly Preferences prefs=test==null?Preferences.Load():new();
+ bool useOverlay;
  readonly CancellationTokenSource cancel=new();
  readonly DispatcherTimer timer=new(){Interval=TimeSpan.FromMilliseconds(65)};
  Panels ui=null!;
@@ -182,6 +201,15 @@ class Embedded(EventWaitHandle signal,EventWaitHandle stop, bool open,string? te
  double revealStart, revealEnd;
  bool inputReady,externalClosed,layerCovered,layerRestored,reopened;
  [DllImport("user32")]static extern nint GetTopWindow(nint h);
+ bool Above(Child upper,Child lower){
+  if(!useOverlay)return GetTopWindow(host)==upper.Handle;
+  // 弹窗属于桌面层，不能在宿主的子窗口列表中查找。只比较这两个窗口的顺序。
+  for(nint h=lower.Handle,i=0;h!=0 && i<512;i++){
+   h=Child.GetWindow(h,3); // GW_HWNDPREV
+   if(h==upper.Handle)return true;
+  }
+  return false;
+ }
  void RestoreLayer(){strip.Raise();card.Raise();}
  double overviewScroll=-1;
  bool reachedEnd,keptOffset;
@@ -216,12 +244,13 @@ class Embedded(EventWaitHandle signal,EventWaitHandle stop, bool open,string? te
  double midHeight,finalHeight;
  bool settled;
  string TestFile=>Path.Combine(AppContext.BaseDirectory,"mount-test.json");
- public void Start((int pid,nint handle)? found=null){
+ public void Start((int pid,nint handle)? found=null,bool? overlay=null){
   (pid,host)=test!=null?(0,(nint)long.Parse(test)):found??Host.Find();
   if(test!=null)engine.View=Demo.Create();
   if(host==0 || !Child.IsWindow(host))throw new InvalidOperationException("请先打开 Codex");
   Dark=IsDark(prefs.Theme);ui=new(prefs,()=>Layout(true),Quit){Collapse=Collapse};
-  strip=new Child(host,"状态");card=new Child(host,"内容");
+  useOverlay=overlay??prefs.Overlay;
+  strip=new Child(host,"状态",useOverlay);card=new Child(host,"内容",useOverlay);
   strip.Root.Cursor=Cursors.Hand;
   if(test==null)_=Task.Run(()=>composer.Watch(host,cancel.Token));
   var popup=new ContextMenu();
@@ -262,7 +291,10 @@ class Embedded(EventWaitHandle signal,EventWaitHandle stop, bool open,string? te
   if(test==null)_=Task.Run(()=>engine.Watch(()=>pid,cancel.Token));
   if(test==null)_=Task.Run(()=>live.Watch(()=>(host,sampling),cancel.Token));
   timer.Tick+=(_,_)=>Tick();timer.Start();Layout(true);
-  if(test==null && !prefs.Saved)ui.SavePreferences();
+  if(test==null && (!prefs.Saved || prefs.Overlay!=useOverlay)){
+   prefs.Overlay=useOverlay;
+   ui.SavePreferences();
+  }
   if(open)pendingOpen=Environment.TickCount64+15000;
   else if(test==null)strip.Root.Dispatcher.InvokeAsync(PrepareTips,DispatcherPriority.ApplicationIdle);
  }
@@ -299,32 +331,51 @@ class Embedded(EventWaitHandle signal,EventWaitHandle stop, bool open,string? te
   var retry=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(350)};
   int attempts=0;
   retry.Tick+=(_,_)=>{
-   if(stop.WaitOne(0) || ++attempts>20){
+   if(signals.Setup.WaitOne(0)){retry.Stop();signals.ShowSetup();return;}
+   if(signals.Stop.WaitOne(0) || ++attempts>20){
     retry.Stop();Application.Current.Shutdown();return;
    }
    var next=Host.Find();
    if(next.pid!=pid || next.handle==0 || !Child.IsWindow(next.handle))return;
    retry.Stop();
-   new Embedded(signal,stop,false,null).Start();
+   new Embedded(signals,false,null).Start(next);
   };
   retry.Start();
  }
  Slot? lastAnchor;
+ double lastScale;
+ bool Foreground(){
+  nint fg=Host.GetForegroundWindow();
+  return fg==host || useOverlay && fg!=0 && (fg==strip.Handle || fg==card.Handle);
+ }
+ void Conceal(){
+  sampling="";
+  if(mode!=0 || card.Visible)Close();
+  strip.Hide();
+ }
  // 宿主先改变尺寸，输入框的位置稍后才更新。这段时间只移动已经展开的面板，
  // 保持距右下角的距离，状态条等到拿到新坐标再显示，避免挡住原生按钮。
  internal static Slot? ResizeAnchor(Slot? previous,int width,int height,long now){
   if(previous==null || now-previous.At>900 || previous.HostWidth==width && previous.HostHeight==height)return null;
   int dx=width-previous.HostWidth,dy=height-previous.HostHeight;
-  return new Slot(previous.Left+dx,previous.Right+dx,previous.Center+dy,width,height,previous.At);
+  return new Slot(previous.Left+dx,previous.Right+dx,previous.Center+dy,width,height,previous.At,previous.Scale);
  }
  void Position(){
-  if(!Child.GetClientRect(host,out var r) || r.Right<190 || r.Bottom<60 || (test==null && Host.IsIconic(host)))return;
+  if(!Child.GetClientRect(host,out var r) || r.Right<190 || r.Bottom<60 ||
+     test==null && (Host.IsIconic(host) || useOverlay && !Foreground())){
+   if(useOverlay)Conceal();
+   return;
+  }
   double d=Scale;
+  if(d!=lastScale){
+   available=-1;lastAnchor=null;lastScale=d;
+   if(test==null)composer.Refresh();
+  }
   int px(double dip)=>(int)Math.Round(dip*d);
   long now=Environment.TickCount64;
-  var anchor=test==null?composer.Current:new Slot(px(85),r.Right-px(190),r.Bottom-px(37),r.Right,r.Bottom,now);
+  var anchor=test==null?composer.Current:new Slot(px(85),r.Right-px(190),r.Bottom-px(37),r.Right,r.Bottom,now,d);
   bool locating=false;
-  if(anchor==null || anchor.HostWidth!=r.Right || anchor.HostHeight!=r.Bottom || now-anchor.At>2400){
+  if(anchor==null || !anchor.Fits(r.Right,r.Bottom,d,now)){
    locating=true;
    strip.Hide();
    anchor=expanded && card.Visible?ResizeAnchor(lastAnchor,r.Right,r.Bottom,now):null;
@@ -468,13 +519,19 @@ class Embedded(EventWaitHandle signal,EventWaitHandle stop, bool open,string? te
  }
  void Tick(){
   tick++;
-  if(stop.WaitOne(0)){Quit();return;}
+  if(signals.Stop.WaitOne(0)){Quit();return;}
+  if(signals.Setup.WaitOne(0)){Detach();signals.ShowSetup();return;}
   if(!Child.IsWindow(host) || !Child.IsWindow(strip.Handle) || !Child.IsWindow(card.Handle)){
    if(test==null)Reconnect();else Quit();return;
   }
   long now=Environment.TickCount64;
-  if(signal.WaitOne(0))pendingOpen=now+15000;
-  bool foreground=Host.GetForegroundWindow()==host;
+  if(signals.Open.WaitOne(0))pendingOpen=now+15000;
+  bool foreground=Foreground();
+  if(test==null && useOverlay && (Host.IsIconic(host) || !foreground && !menu)){
+   wasForeground=false;
+   if(dragging){dragging=false;strip.Root.ReleaseMouseCapture();}
+   Conceal();return;
+  }
   if(test==null && foreground!=wasForeground){
     wasForeground=foreground;
     if(foreground){composer.Refresh();RestoreLayer();}
@@ -530,11 +587,11 @@ class Embedded(EventWaitHandle signal,EventWaitHandle stop, bool open,string? te
  Rect Bounds()=>new(card.Left,card.Top,card.Width,card.Height);
  void TestTick(){
   if(tick==5){
-   using var cover=new Child(host,"遮挡测试");
+   using var cover=new Child(host,"遮挡测试",useOverlay);
    cover.Root.Background=B(Ink);
    cover.Move(strip.Left,strip.Top,strip.Width,strip.Height,0);
-   layerCovered=GetTopWindow(host)==cover.Handle;
-   RestoreLayer();layerRestored=GetTopWindow(host)==strip.Handle;
+   layerCovered=Above(cover,strip);
+   RestoreLayer();layerRestored=Above(strip,cover);
   }
   if(tick==6)PrepareTips();
   if(tick==8){
@@ -602,7 +659,7 @@ class Embedded(EventWaitHandle signal,EventWaitHandle stop, bool open,string? te
   }
   if(tick==64){
    testCollapsed=!card.Visible;
-   bool parent=Child.GetParent(strip.Handle)==host && Child.GetParent(card.Handle)==host;
+   bool parent=strip.Attached && card.Attached;
    File.WriteAllText(TestFile,JsonSerializer.Serialize(new {parent,midHeight,finalHeight,settled,layerCovered,layerRestored,initialTab,rangesOk,curveMoving,digitsMoving,reopened,inputReady,externalClosed,overviewScroll,reachedEnd,keptOffset,revealStart,revealEnd,testPanel,testTransition,testTabs,testCollapsed,strip.Width,strip.Height,cardWidth=card.Width,cardHeight=card.Height}));
    Quit();
   }
