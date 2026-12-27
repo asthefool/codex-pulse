@@ -3,7 +3,6 @@ bin/
 obj/
 artifacts/
 publish/
-/src/CodexPulse.Rust/target/
 .vs/
 .idea/
 *.user
@@ -43,4 +42,3 @@ layout.txt
 !/assets/steps-dark.png
 *.mp4
 *.npz
-/src/CodexPulse.Rust/*.bgra

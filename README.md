@@ -5,9 +5,9 @@
 <p align="center"><strong>在 Codex 输入框旁看速度、首字延迟和上下文占用。点开状态栏，追到每一次调用。</strong></p>
 
 <p align="center">
-  <a href="https://github.com/asthefool/codex-pulse/releases/download/v0.3.1/CodexPulse-0.3.1-win-x64.zip"><strong>↓ 下载 Windows 便携版 · v0.3.1</strong></a><br>
-  <a href="https://github.com/asthefool/codex-pulse/releases/tag/v0.3.1">版本说明</a> ·
-  <a href="https://github.com/asthefool/codex-pulse/releases/download/v0.3.1/SHA256SUMS.txt">SHA-256</a> ·
+  <a href="https://github.com/asthefool/codex-pulse/releases/download/v0.3.10/CodexPulse-0.3.10-win-x64.zip"><strong>↓ 下载 Windows 便携版 · v0.3.10</strong></a><br>
+  <a href="https://github.com/asthefool/codex-pulse/releases/tag/v0.3.10">版本说明</a> ·
+  <a href="https://github.com/asthefool/codex-pulse/releases/download/v0.3.10/SHA256SUMS.txt">SHA-256</a> ·
   <a href="README.en.md">English</a>
 </p>
 
@@ -43,7 +43,7 @@
 
 Codex Pulse 是面向 **Windows 11 x64** 的非官方工具，与 OpenAI 无隶属关系。界面为简体中文，数据在本地处理，无需 API 密钥。
 
-1. 下载 [`CodexPulse-0.3.1-win-x64.zip`](https://github.com/asthefool/codex-pulse/releases/download/v0.3.1/CodexPulse-0.3.1-win-x64.zip)，核对同一版本的 [SHA256SUMS.txt](https://github.com/asthefool/codex-pulse/releases/download/v0.3.1/SHA256SUMS.txt)。便携包已包含 .NET 桌面运行时。程序未签名，运行前请确认来源可信。
+1. 下载 [`CodexPulse-0.3.10-win-x64.zip`](https://github.com/asthefool/codex-pulse/releases/download/v0.3.10/CodexPulse-0.3.10-win-x64.zip)，核对同一版本的 [SHA256SUMS.txt](https://github.com/asthefool/codex-pulse/releases/download/v0.3.10/SHA256SUMS.txt)。便携包已包含 .NET 桌面运行时。程序未签名，运行前请确认来源可信。
 2. 将整个压缩包解压到个人可写目录，双击 `CodexPulse.exe`。使用普通用户权限即可。
 3. 首次打开时，可以先用「体验演示」熟悉操作。已有记录可选「本地记录」。想看实时数据，请打开 Codex 桌面端的本地聊天，再点「连接 Codex」。
 
@@ -53,7 +53,7 @@ Codex Pulse 是面向 **Windows 11 x64** 的非官方工具，与 OpenAI 无隶�
 
 连接后，鼠标悬停在状态栏数值上可看趋势，单击可展开面板。按住状态栏约 0.2 秒再左右拖动，松开后保存位置。右键可进入设置或退出。在设置中按点选顺序排列 1 至 6 个指标，输入框较窄时会优先保留前面的指标。
 
-**连接后仍看不到状态栏？** 在解压目录打开 PowerShell，运行 `.\CodexPulse.exe --welcome`，开启「兼容显示」，再点「连接 Codex」。即使状态栏不可见，v0.3.1 也能用这条命令返回启动页。
+**连接后仍看不到状态栏？** 在解压目录打开 PowerShell，运行 `.\CodexPulse.exe --welcome` 返回启动页，开启「兼容显示」，再点「连接 Codex」。
 
 默认使用嵌入模式。兼容模式把状态栏和详情放在跟随 Codex 的浮层上，切到其他应用或最小化时隐藏。连接成功后记住选择。在面板「设置」里更改时，下次连接生效。
 
@@ -75,9 +75,7 @@ Codex Pulse 是面向 **Windows 11 x64** 的非官方工具，与 OpenAI 无隶�
 
 ### 数字怎么读
 
-从 [`main` 源码构建](#从源码构建)的 WPF 版已更新到 0.3.10。上方下载链接仍指向已发布的 v0.3.1。
-
-- **用量不全时**，0.3.10 会保留日志里的总量。单步详情中的「—」表示缺失，实测为零时显示「0」。汇总中的「≥」表示只加总了能确认的用量。缺少计价所需分项的步骤标为「未定价」。
+- **用量不全时**，保留日志里的总量。单步详情中的「—」表示缺失，实测为零时显示「0」。汇总中的「≥」表示只加总了能确认的用量。缺少计价所需分项的步骤标为「未定价」。
 - **迟到的记录**会补回原轮次。主会话和子代理各自明确记录的请求分别统计。缺少会话标识的继承副本会按祖先会话的响应 ID、模型和用量核对，避免跨日重计。
 - **思考等级**按轮次 ID 关联记录中的模型设置。缺失时显示「未记录」，无法由思考 Token 数反推出档位。
 - **输入**包含命中缓存的 Token。**正文**等于总输出减去思考，可能包含工具参数。缺少有效推理用量时，思考和正文显示「—」。
@@ -108,7 +106,7 @@ Codex Pulse 是面向 **Windows 11 x64** 的非官方工具，与 OpenAI 无隶�
 | --- | --- |
 | `--demo` | 独立演示，使用模拟数据，不读取真实会话。 |
 | `--window` | 打开独立的本地记录窗口，无需启动 Codex。独立窗口中的设置仅本次有效。 |
-| `--welcome` | 打开启动页。运行中的 v0.3.1 会断开当前连接，返回启动页。 |
+| `--welcome` | 打开启动页。若程序正在运行，会断开当前连接并返回启动页。 |
 | `--follow` | 等待 Codex 窗口出现，最长 60 秒，适合已有的启动脚本。 |
 | `--details` | 请求在输入框就绪后展开详情。 |
 | `--exit` | 通知嵌入监控器或启动页退出。独立窗口用右上角关闭。 |
@@ -135,7 +133,7 @@ pwsh -File ./scripts/package.ps1
 
 首次发布构建需要从 NuGet 还原运行时包。脚本只复制清单内的源码和资源，从解压的源码构建便携包，校验压缩包内文件，并对解压后的程序执行离线自检。产物位于 `artifacts/release-*/dist/`。新增源文件或公开资源时请同步更新[打包清单](scripts/package.ps1)。[Windows CI](.github/workflows/ci.yml) 使用同一脚本。
 
-仓库里的 `src/CodexPulse.Rust` 是独立的 Windows 原型。打包脚本仅构建 WPF 版。要在仓库根目录单独测试原型，可运行 `cargo test --locked --manifest-path src/CodexPulse.Rust/Cargo.toml`。
+需要复现正式版时，请使用 [v0.3.10 的 WPF 源码包](https://github.com/asthefool/codex-pulse/releases/download/v0.3.10/CodexPulse-0.3.10-source.zip)。`main` 分支可能包含尚未发布的改动。
 
 ## 许可与致谢
 
