@@ -22,6 +22,8 @@ sealed class MetricTip : Border
         Width=13,Height=13,VerticalAlignment=VerticalAlignment.Center
     };
     Call? last;
+    Array? samples;
+    double[] points=[];
     long window=-1;
     public MetricTip(string key,PanelLayout? layout=null){
         Key=key;
@@ -78,9 +80,16 @@ sealed class MetricTip : Border
         if(Key=="上下文"){ContextUsage(s);return;}
         bool speed=Key=="速度";
         double? n=speed?live?.Rate??s?.Messages.LastOrDefault()?.Speed:s?.Turns.LastOrDefault()?.Ttft/1000d;
-        double[] points=speed?(live?.History??s?.Messages.Select(m=>m.Speed).ToArray()??[]):
-            s?.Turns.Where(t=>t.Ttft>=0).Select(t=>t.Ttft/1000d).ToArray()??[];
-        points=points.Where(x=>x>=0 && double.IsFinite(x)).TakeLast(18).ToArray();
+        Array? source=speed?(Array?)live?.History??s?.Messages:s?.Turns;
+        if(source!=samples){
+            samples=source;
+            points=source switch{
+                Decode[] messages=>Recent(messages,18,m=>m.Speed),
+                Turn[] turns=>Recent(turns,18,t=>t.Ttft/1000d),
+                double[] rates=>Recent(rates,18,r=>r),
+                _=>[]
+            };
+        }
         title.Text=speed?(live==null?"输出速度":"实时速度 ≈"):"首字延迟";
         note.Text=speed?Model(s,true):points.Length>0?$"均值 {points.Average():0.0}s":"等待首字记录";
         note.ToolTip=speed?Model(s):points.Length>0?$"最近 {points.Length} 轮有效首字延迟的平均值":null;
@@ -100,11 +109,11 @@ sealed class MetricTip : Border
         if(u.CacheKnown){
             items.Add(("已缓存输入",cached,"#20AA99"));
             items.Add(("未缓存输入",input-cached,"#417FDC"));
-        }else items.Add(("输入合计",input,"#417FDC"));
+        }else if(u.HasInput)items.Add(("输入合计",input,"#417FDC"));
         if(u.Reasoning.HasValue){
             items.Add(("非推理输出",output-thought,"#F08B42"));
             items.Add(("推理输出",thought,"#A561DC"));
-        }else items.Add(("输出合计",output,"#F08B42"));
+        }else if(u.HasOutput)items.Add(("输出合计",output,"#F08B42"));
         items.Add(("未分类",used-input-output,"#E65682"));
         items.Add(("剩余可用",Math.Max(0,capacity-used),Dark?"#515459":"#D2D4D8"));
         return [..items];
@@ -112,10 +121,11 @@ sealed class MetricTip : Border
     void ContextUsage(Snapshot? s){
         if(window==(s?.Window??0) && last==s?.Latest && breakdown==s?.Breakdown)return;
         breakdown=s?.Breakdown;
-        estimate.Visibility=breakdown==null?Visibility.Collapsed:Visibility.Visible;
+        estimate.Visibility=Visibility.Collapsed;
         last=s?.Latest;window=s?.Window??0;
         rows.Children.Clear();track.Children.Clear();track.ColumnDefinitions.Clear();
-        if(last==null || window<=0){note.Text="等待用量记录";return;}
+        if(last==null || last.U.MissingTotals>0 || window<=0){note.Text="等待用量记录";return;}
+        if(breakdown!=null)estimate.Visibility=Visibility.Visible;
         note.Text=$"{K(last.U.Total)} / {K(window)}  ({s!.Context:0.#}%)";
         estimate.ToolTip=breakdown!=null && breakdown.Counts.Sum()>last.U.Total?"本地估算，分类已按记录总量等比折算。":"本地估算，图片、加密内容等差额计入其他。";
         Populate(track,rows,last.U,window,breakdown,false);

@@ -36,6 +36,7 @@ sealed partial class CallTable : ListPage
     readonly TextBlock count=T("",13,Ink), estimate=T("",13,Muted), number=T("",13,Ink,true);
     readonly Viewbox footerTotals;
     readonly TextBlock title=T("",13,Ink,true), duration=T("",12.5,Muted);
+    readonly TextBlock detailLevel=T("",13,Accent,true),detailTotal=T("",12.5,Muted);
     readonly TextBlock delay=T("",12.5,Ink),outputTime=T("",12.5,Ink),rate=T("",13,Teal,true);
     readonly Grid phases=new(){Height=6,VerticalAlignment=VerticalAlignment.Center,Margin=new(16,0,16,0)};
     readonly FrameworkElement timeline;
@@ -152,7 +153,9 @@ sealed partial class CallTable : ListPage
         }
         title.Foreground=B(Accent);
         title.FontWeight=number.FontWeight=FontWeights.SemiBold;
-        title.Margin=new(0,0,10,0);
+        var identity=Pair(title,detailLevel);
+        identity.HorizontalAlignment=HorizontalAlignment.Left;
+        identity.Margin=new(0,0,10,0);
         var close=Btn("收起详情",CloseDetail);
         close.Width=close.Height=26;
         close.Padding=new(0);
@@ -161,7 +164,6 @@ sealed partial class CallTable : ListPage
             StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round,
             HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center};
         close.ToolTip="收起详情";
-        title.MaxWidth=406;
         string waitColor=Dark?"#91B7FF":"#5089DF",outputColor=Dark?"#51CDB5":"#159E87";
         static StackPanel Phase(string label,string color,TextBlock value)=>Row(
             new Border{Background=B(color),Width=7,Height=7,CornerRadius=new(4),VerticalAlignment=VerticalAlignment.Center},
@@ -176,7 +178,7 @@ sealed partial class CallTable : ListPage
         timeline=Cells((0,Row(Phase("首字",waitColor,delay),Gap(16),Phase("输出",outputColor,outputTime))),
             (-1,phases),(0,rate));
         var times=new Grid{Height=22,Children={timeline,timingNote}};
-        var detail=Stack(Pair(Fit(title,true),Row(duration,Gap(8),close)),Gap(1),times,Gap(5),fields);
+        var detail=Stack(Pair(identity,Row(detailTotal,duration,Gap(8),close)),Gap(1),times,Gap(5),fields);
         inspector=Sheet(detail,0);
         inspector.Padding=new(15,6,14,8);
         inspector.Margin=new(0,CardGap,0,0);
@@ -520,9 +522,9 @@ sealed partial class CallTable : ListPage
                 model.Set(profile);
                 model.ToolTip=ProfileName(profile)+(c.Effort=="persistent"?" · Persistent":"")
                     +(c.ContextModel!=""?" · 模型取自轮次记录":"");
-                input.Text=K(c.U.Input);
-                thought.Text=c.U.Reasoning is long r?K(r):"—";
-                body.Text=c.U.Body is long b?K(b):"—";
+                input.Text=Tokens(c.U.KnownInput);
+                thought.Text=Tokens(c.U.Reasoning);
+                body.Text=Tokens(c.U.Body);
                 var cost=UsageCost.ForCall(c);
                 var money=CostShade(cost);
                 var hit=CacheShade(c.U.Hit);
@@ -591,12 +593,15 @@ sealed partial class CallTable : ListPage
         item.Highlight(true);
         inspector.Visibility=Visibility.Visible;
         var c=item.Call;
-        title.Text=$"{item.Step.Tag} #{item.Step.Number}  ·  {c.At:HH:mm:ss}  ·  {ProfileName(c.Profile)}";
-        title.ToolTip=$"{c.At:yyyy/MM/dd HH:mm:ss}  ·  {ProfileName(c.Profile)}\n{item.Step.Source.Name}"+
+        title.Text=$"{item.Step.Tag} #{item.Step.Number}  ·  {c.At:HH:mm:ss}  ·  {ModelName(c.Profile.Model)}";
+        detailLevel.Text=$" ({Level(c.Effort)})";
+        detailTotal.Text=c.U.MissingTotals==0?$"总计 {c.U.Total:N0} Token":"总量未记录";
+        title.ToolTip=detailLevel.ToolTip=$"{c.At:yyyy/MM/dd HH:mm:ss}  ·  {ProfileName(c.Profile)}\n{item.Step.Source.Name}"+
             $"\n整轮耗时 {Sec(item.Step.Turn?.Duration)}  ·  工具 {Sec(item.Step.Turn?.Tools)}";
         var step=item.Step;
         var time=step.Timing;
         duration.Text=time.HasValue?"本步耗时  "+Seconds(time.Value.Duration):"";
+        duration.Margin=new(time.HasValue?14:0,0,0,0);
         duration.ToolTip=timeline.ToolTip=timingNote.ToolTip=TimingTip(step);
         bool measured=time?.First!=null;
         timeline.Visibility=measured?Visibility.Visible:Visibility.Collapsed;
@@ -610,10 +615,11 @@ sealed partial class CallTable : ListPage
             phases.ColumnDefinitions[0].Width=new(first,GridUnitType.Star);
             phases.ColumnDefinitions[1].Width=new(data.Duration-first,GridUnitType.Star);
         }
-        totals[0].Text=$"{c.U.Input:N0}";totals[1].Text=c.U.Hit>=0?$"{c.U.Cached:N0}":"—";
-        totals[2].Text=$"{c.U.Output:N0}";
-        totals[3].Text=c.U.Reasoning?.ToString("N0")??"—";
-        totals[4].Text=c.U.Body?.ToString("N0")??"—";
+        totals[0].Text=Exact(c.U.KnownInput);
+        totals[1].Text=Exact(c.U.CacheKnown?c.U.Cached:null);
+        totals[2].Text=Exact(c.U.KnownOutput);
+        totals[3].Text=Exact(c.U.Reasoning);
+        totals[4].Text=Exact(c.U.Body);
         var cost=UsageCost.ForCall(c);
         totals[5].Text=cost.Priced>0?cost.Yuan:"未定价";
         totals[5].Foreground=Paint(CostShade(cost));

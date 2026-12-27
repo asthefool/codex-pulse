@@ -993,9 +993,7 @@ impl Panel<'_> {
         let x = left + 16;
         let end = right - 17;
         let span = (end - x + 12) / 4;
-        let input = all_known(totals.input, totals.input_known, totals.count);
         let output = all_known(totals.output, totals.output_known, totals.count);
-        let token_count = input.zip(output).map(|(a, b)| a.saturating_add(b));
         self.c.gradient(
             [left + 1, ROW_TOP - 30, right - 1, ROW_TOP + 58],
             blend(self.p.panel, self.p.select, 0.52),
@@ -1027,7 +1025,7 @@ impl Panel<'_> {
             ),
             (
                 "总 Token",
-                known(token_count),
+                known(totals.tokens()),
                 format!("输出 {}", known(output)),
                 self.p.text,
             ),

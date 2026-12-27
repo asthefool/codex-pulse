@@ -22,7 +22,7 @@ sealed class ContextIndex(Meta meta)
 {
     public readonly Meta Info=meta;
     public long Offset;
-    long baseline;
+    long baseline,ordinal,firstOwnRecord;
     readonly long[] counts=new long[Composition.Names.Length];
     public Composition? Result;
     DateTime skipUntil;
@@ -55,12 +55,17 @@ sealed class ContextIndex(Meta meta)
             case "compaction":Text(7,p.S("text"));break;
         }
     }
-    public void Consume(string line){
+    internal void Consume(string line){
+        Consume(System.Text.Encoding.UTF8.GetBytes(line),null);
+        ordinal++;
+    }
+    void Consume(ReadOnlyMemory<byte> line,string? target){
         try{
             using var doc=JsonDocument.Parse(line);
             var r=doc.RootElement;var p=r.V("payload");
             var kind=r.S("type");
             if(kind=="session_meta"){
+                if(ordinal==0 && p.S("id")==Info.Id)firstOwnRecord=p.N("subagent_history_start_ordinal");
                 Text(2,p.V("base_instructions").S("text"));baseline=counts[2];return;
             }
             if(skipUntil!=default){
@@ -76,20 +81,30 @@ sealed class ContextIndex(Meta meta)
                     break;
                 case "response_item":Item(p);break;
                 case "token_usage_record":
+                    // 继承的正文仍占上下文，继承的用量记录不能作为本轮分类的截止位置。
+                    if(ordinal<firstOwnRecord)return;
                     if(p.S("thread_id")!="" && p.S("thread_id")!=Info.Id)return;
                     string id=p.S("response_id");
-                    Result=new(id==""?r.S("timestamp"):id,(long[])counts.Clone());break;
+                    if(id=="")id=Call.LocalKey(ordinal);
+                    if((target==null || id==target) && Result?.Response!=id)
+                        Result=new(id,(long[])counts.Clone());
+                    break;
                 case "event_msg" when p.S("type")=="thread_rolled_back":
                     Array.Clear(counts);counts[2]=baseline;Result=null;break;
             }
         }catch(Exception e) when(e is JsonException or InvalidOperationException or RegexMatchTimeoutException){}
     }
-    public Composition? Read(Snapshot s){
+    public Composition? Read(Snapshot s,long through){
         if(s.Latest==null)return null;
         using var file=new FileStream(Info.File,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete,65536);
+        return Read(file,s,through);
+    }
+    internal Composition? Read(Stream file,Snapshot s,long through){
+        if(s.Latest is not {} latest)return null;
         if(Offset==0)skipUntil=s.Compacts.LastOrDefault()?.At??default;
         file.Position=Offset;
-        Offset=Lines.Read(file,Consume,false);
-        return Result?.Response==s.Latest.Response && Result.Counts.Sum()>0?Result:null;
+        // 分类与用量共用同一帧的文件边界。旧轮补写或下一帧的新响应不能覆盖当前分类。
+        Offset=Lines.ReadUtf8(file,line=>Consume(line,latest.Response),false,()=>ordinal++,through:through);
+        return Result?.Response==latest.Response && Result.Counts.Sum()>0?Result:null;
     }
 }

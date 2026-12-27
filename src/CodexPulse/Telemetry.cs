@@ -17,35 +17,49 @@ record Usage(long Input, long Cached, long Output, long Thought, long Total)
     {
         long input=j.N("input_tokens",-1),cached=j.N("cached_input_tokens",-1);
         long output=j.N("output_tokens",-1),thought=j.N("reasoning_output_tokens",-1);
-        return new(Math.Max(0,input),Math.Max(0,cached),Math.Max(0,output),Math.Max(0,thought),
-            j.N("total_tokens",Math.Max(0,input)+Math.Max(0,output))){
+        long total=j.N("total_tokens",-1);
+        if(total<0 && input>=0 && output>=0 && input<=long.MaxValue-output)total=input+output;
+        return new(Math.Max(0,input),Math.Max(0,cached),Math.Max(0,output),Math.Max(0,thought),Math.Max(0,total)){
+            HasInput=input>=0,HasOutput=output>=0,MissingTotals=total<0?1:0,
             HasThought=thought>=0 && thought<=output, HasCache=cached>=0 && cached<=input,
-            HasPricingData=input>=0 && cached>=0 && cached<=input && output>=0
         };
     }
+    public bool HasInput {get;init;}=true;
+    public bool HasOutput {get;init;}=true;
+    public int MissingTotals {get;init;}
     public bool HasThought {get;init;}=true;
     public bool HasCache {get;init;}=true;
-    public bool HasPricingData {get;init;}=true;
-    public long? Reasoning=>HasThought && Thought>=0 && Thought<=Output?Thought:null;
+    public long? KnownInput=>HasInput?Input:null;
+    public long? KnownOutput=>HasOutput?Output:null;
+    public long? KnownTotal=>MissingTotals==0?Total:null;
+    public long? Reasoning=>HasOutput && HasThought && Thought>=0 && Thought<=Output?Thought:null;
     public long? Body=>Output-Reasoning;
-    public bool CacheKnown => HasCache && Cached>=0 && Cached<=Input;
+    public bool CacheKnown => HasInput && HasCache && Cached>=0 && Cached<=Input;
     public double Hit => CacheKnown && Input>0 ? 100d*Cached/Input : -1;
 
     // 总量和可拆分程度是两件事。某个步骤缺字段时，不把汇总后的零当作观测值。
+    internal struct Accumulator
+    {
+        long input,cached,output,thought,total;
+        int missingTotals;
+        bool missingInput,missingOutput,missingCache,missingThought;
+        public readonly long Total=>total;
+        public void Add(Usage u){
+            input+=u.Input; cached+=u.Cached; output+=u.Output; thought+=u.Thought; total+=u.Total;
+            missingTotals+=u.MissingTotals;
+            missingInput|=!u.HasInput;missingOutput|=!u.HasOutput;
+            missingCache|=!u.CacheKnown;missingThought|=!u.Reasoning.HasValue;
+        }
+        public readonly Usage Value=>new(input,cached,output,thought,total){
+            HasInput=!missingInput,HasOutput=!missingOutput,MissingTotals=missingTotals,
+            HasCache=!missingCache,HasThought=!missingThought
+        };
+    }
     public static Usage Sum(IEnumerable<Usage> rows)
     {
-        long input=0,cached=0,output=0,thought=0,total=0;
-        bool cacheKnown=true,reasoningKnown=true,priced=true;
-        foreach (var u in rows)
-        {
-            input+=u.Input; cached+=u.Cached; output+=u.Output; thought+=u.Thought; total+=u.Total;
-            cacheKnown &= u.CacheKnown;
-            reasoningKnown &= u.Reasoning.HasValue;
-            priced &= u.HasPricingData;
-        }
-        return new(input,cached,output,thought,total) {
-            HasCache=cacheKnown,HasThought=reasoningKnown,HasPricingData=priced
-        };
+        var sum=new Accumulator();
+        foreach(var row in rows)sum.Add(row);
+        return sum.Value;
     }
 }
 record Quota(double Left, long Reset, long Minutes, DateTime At, DateTime Start, double Initial)
@@ -74,35 +88,50 @@ record Decode(long End,long Duration,long Tokens) {
 readonly record struct ModelProfile(string Model,string Effort);
 record Call(DateTime At, string Model, string Turn, string Response, Usage U)
 {
+    // 旧版累计和缺 ID 时的文件行号只在本会话内使用，不能跨会话去重或关联外部计时。
+    public bool HasResponse {get;init;}=true;
+    public bool HasOwner {get;init;}
+    public bool CanMatchTiming=>HasResponse && U.HasInput && U.HasOutput;
+    internal static string LocalKey(long ordinal)=>"local-"+ordinal;
     public string Effort {get;init;}="";
     public string ContextModel {get;init;}="";
     // 原始 Model 仍是计价依据。少量旧记录只有 turn_context 提供模型名。
     public ModelProfile Profile=>new(Model.Length==0?ContextModel:Model,Effort);
 }
-record Turn(string Id, DateTime At, long Duration, long Ttft, long Tools, long Output, int Count)
+record Turn(string Id, DateTime At, long Duration, long Ttft, long Tools, long? Output, int Count)
 {
-    public double Speed => Duration > 0 ? Output * 1000d / Duration : -1;
+    public double Speed => Duration>0 && Output is long n ? n*1000d/Duration : -1;
+    public static double AverageSpeed(IEnumerable<Turn> turns)
+    {
+        long duration=0,output=0;
+        foreach(var t in turns){
+            if(t.Duration<=0 || t.Output is not long n)continue;
+            output+=n;duration+=t.Duration;
+        }
+        return duration>0?1000d*output/duration:-1;
+    }
 }
-record Compact(DateTime At, long Before, long After);
+record Compact(DateTime At,long? Before,long? After=null,bool Waiting=true);
 record Meta(string Id, string File, string Name, string Project, string Parent, string Status);
 record Snapshot(Meta Info, Call[] Calls, Turn[] Turns, Compact[] Compacts, Usage Total, long Window, Quota? Short, Quota? Week, DateTime? Started, long Tools, DateTime Last, int Skipped,Decode[] Messages)
 {
     public Composition? Breakdown {get;init;}
     public ModelProfile? ActiveProfile {get;init;}
     public string ActiveTurn {get;init;}="";
+    internal long? ActiveOutput {get;init;}
     public double Pace
     {
         get
         {
             if (!Busy || Started == null) return Turns.LastOrDefault()?.Speed ?? -1;
             double elapsed = (DateTime.Now - Started.Value).TotalSeconds;
-            long output = Calls.Reverse().TakeWhile(c => c.At >= Started.Value)
-                .Where(c => ActiveTurn=="" || c.Turn=="" || c.Turn==ActiveTurn).Sum(c => c.U.Output);
-            return elapsed >= .5 && output > 0 ? output / elapsed : -1;
+            return elapsed >= .5 && ActiveOutput is >0 ? ActiveOutput.Value / elapsed : -1;
         }
     }
-    public Call? Latest => Calls.LastOrDefault();
-    public double Context => Window > 0 && Latest != null ? 100d * Latest.U.Total / Window : -1;
+    // 采集按落盘顺序编号。旧轮次可以补写在文件尾部，概览仍取最近有效的一步。
+    internal int? LatestIndex {get;init;}
+    public Call? Latest => LatestIndex is int i ? Calls.ElementAtOrDefault(i) : Calls.LastOrDefault();
+    public double Context => Window>0 && Latest?.U is {MissingTotals:0} u ? 100d*u.Total/Window : -1;
     public bool Busy => Started != null && DateTime.Now - Last < TimeSpan.FromMinutes(10);
 }
 class Ledger(Meta info)
@@ -118,30 +147,38 @@ class Ledger(Meta info)
     readonly List<(long a, long b)> intervals = [];
     Quota? shortQ, week;
     long window;
-    readonly Dictionary<string,(long Output,int Count)> pendingUsage = [];
+    DateTime windowAt;
+    readonly Dictionary<string,(long? Output,int Count)> pendingUsage = [];
     readonly Dictionary<string,int> completed = [];
     int skipped;
     string turn = "";
     readonly Dictionary<string,ModelProfile> profiles=[];
+    readonly HashSet<string> observedTurns=[];
+    string latestTurn="";
+    DateTime latestTurnAt;
+    int latestIndex=-1;
+    string latestReadingTurn="";
     ModelProfile? activeProfile;
     DateTime? started;
     DateTime last;
     Usage total = new(0, 0, 0, 0, 0);
     bool modern;
     Snapshot? frozen;
-    bool turnsRevised, compactsRevised;
+    bool callsRevised, turnsRevised, compactsRevised;
     long? toolTime = 0;
     long Tools => toolTime ??= Union(intervals);
     public Snapshot Freeze()
     {
-        // 已发布的数组保持只读。调用和消息只追加，轮次和压缩记录还可能原位补写。
+        // 已发布的数组保持只读。补齐旧版调用的响应 ID 时，步数不变也要替换数组。
         static T[] Copy<T>(List<T> rows, T[]? prior, bool revised = false) =>
             !revised && prior != null && prior.Length == rows.Count ? prior : rows.ToArray();
-        var next = new Snapshot(Info, Copy(calls,frozen?.Calls), Copy(turns,frozen?.Turns,turnsRevised),
+        var next = new Snapshot(Info, Copy(calls,frozen?.Calls,callsRevised), Copy(turns,frozen?.Turns,turnsRevised),
             Copy(compacts,frozen?.Compacts,compactsRevised), total, window, shortQ, week, started,
             Tools, last, skipped, Copy(messages,frozen?.Messages))
-            {ActiveProfile=started!=null?activeProfile:null,ActiveTurn=started!=null?turn:""};
-        turnsRevised = compactsRevised = false;
+            {ActiveProfile=started!=null?activeProfile:null,ActiveTurn=started!=null?turn:"",
+             ActiveOutput=started!=null?pendingUsage.GetValueOrDefault(turn).Output:null,
+             LatestIndex=latestIndex==calls.Count-1?null:latestIndex};
+        callsRevised = turnsRevised = compactsRevised = false;
         if (frozen != null && frozen == next) return frozen;
         return frozen = next;
     }
@@ -151,28 +188,54 @@ class Ledger(Meta info)
         foreach (var (a, b) in ranges.OrderBy(x => x.a)) { if (a > 0 && b >= a) { sum += Math.Max(0, b - Math.Max(end, a)); end = Math.Max(end, b); } }
         return sum;
     }
-    void Add(Call c, Usage thread)
+    void ObserveTurn(string id,DateTime at)
     {
-        if (!seen.Add(c.Response)) return;
-        if(c.Turn==turn && turn.Length>0)activeProfile=c.Profile;
-        if (compacts.Count > 0 && compacts[^1].After == 0) {
-            compacts[^1] = compacts[^1] with { After = c.U.Total };
-            compactsRevised = true;
+        // 没有 task_started 的日志也能按首条记录排序。同一时间由先后出现顺序决定。
+        if(id=="" || !observedTurns.Add(id) || at<latestTurnAt)return;
+        latestTurn=id;
+        latestTurnAt=at;
+    }
+    void Add(Call c, Usage thread, bool firstModern=false)
+    {
+        if (c.HasResponse && !seen.Add(c.Response)) return;
+        var owner=c.Turn==""?turn:c.Turn;
+        ObserveTurn(owner,c.At);
+        // 跨轮按首次记录的顺序，同轮才比较单步时间。文件尾部可能补写旧轮的调用。
+        bool newer=latestIndex<0 || c.At>=calls[latestIndex].At;
+        bool current=owner=="" ? newer : owner==latestTurn && (owner!=latestReadingTurn || newer);
+        if(current && c.Turn==turn && turn.Length>0)activeProfile=c.Profile;
+        // 过渡日志可能先写 token_count。只有同轮、同累计、同分项才确认是同一步。
+        if(firstModern && calls.Count>0 && c.Turn!="" && calls[^1].Turn==c.Turn &&
+            thread.Total>0 && thread.Total==total.Total && c.U.HasInput && c.U.HasOutput && calls[^1].U==c.U){
+            calls[^1]=c;
+            callsRevised=true;
+            return;
+        }
+        if(current){
+            latestIndex=calls.Count;
+            latestReadingTurn=owner;
+            if (compacts.Count>0 && compacts[^1].Waiting && c.At>=compacts[^1].At) {
+                compacts[^1] = compacts[^1] with { After=c.U.KnownTotal,Waiting=false };
+                compactsRevised = true;
+            }
         }
         calls.Add(c);
-        total = thread.Total > 0 ? thread : Usage.Sum([total,c.U]);
+        if(thread.Total<=0)total=Usage.Sum([total,c.U]);
+        else if(current || thread.Total>total.Total)total=thread;
         // 迟到的用量回写所属轮次。已经发布的快照保持不变，下一帧才显示修正值。
-        var owner=c.Turn==""?turn:c.Turn;
         if(owner!="" && completed.TryGetValue(owner,out int position)){
             var prior=turns[position];
-            turns[position]=prior with {Output=prior.Output+c.U.Output,Count=prior.Count+1};
+            turns[position]=prior with {Output=(prior.Count==0?0:prior.Output)+c.U.KnownOutput,Count=prior.Count+1};
             turnsRevised = true;
         }else{
             var pending=pendingUsage.GetValueOrDefault(owner);
-            pendingUsage[owner]=(pending.Output+c.U.Output,pending.Count+1);
+            pendingUsage[owner]=((pending.Count==0?0:pending.Output)+c.U.KnownOutput,pending.Count+1);
         }
     }
-    public void Consume(string line)=>Consume(Encoding.UTF8.GetBytes(line));
+    public void Consume(string line){
+        Consume(Encoding.UTF8.GetBytes(line));
+        ordinal++;
+    }
     void Consume(ReadOnlyMemory<byte> line)
     {
         try
@@ -186,20 +249,20 @@ class Ledger(Meta info)
             }
             if (!r.V("timestamp").TryGetDateTimeOffset(out var dto)) return;
             DateTime at = dto.LocalDateTime;
+            string threadId=p.S("thread_id");
+            if(threadId!="" && threadId!=Info.Id)return;
             if (kind == "turn_context")
             {
-                if(p.S("thread_id") is {Length:>0} threadId && threadId!=Info.Id)return;
                 string id=p.S("turn_id");
+                ObserveTurn(id,at);
                 var context=new ModelProfile(p.S("model"),p.S("effort").Trim().ToLowerInvariant());
                 if(id.Length>0)profiles[id]=context;
                 if(id.Length==0 || id==turn)activeProfile=context;
                 return;
             }
-            if (kind == "compacted") { compacts.Add(new(at, calls.LastOrDefault()?.U.Total ?? 0, 0)); return; }
+            if (kind == "compacted") { compacts.Add(new(at,latestIndex<0?null:calls[latestIndex].U.KnownTotal)); return; }
             if (kind == "token_usage_record")
             {
-                if (p.S("thread_id") != "" && p.S("thread_id") != Info.Id) return;
-                modern = true;
                 string key = p.S("response_id");
                 string id=p.S("turn_id"), name=p.S("model");
                 // 延迟写入的调用只能关联自身轮次，不能取最新会话或父代理的档位。
@@ -207,25 +270,37 @@ class Ledger(Meta info)
                 string effort=p.S("effort").Trim().ToLowerInvariant();
                 if(effort=="" && (name=="" || context.Model==name || string.IsNullOrEmpty(context.Model)))
                     effort=context.Effort??"";
-                var call=new Call(at,name,id,key.Length>0?key:r.S("timestamp"),Usage.Read(p.V("usage")))
-                    {Effort=effort,ContextModel=name==""?context.Model??"":""};
-                Add(call,Usage.Read(p.V("thread_token_usage")));
-                last = at; return;
+                var call=new Call(at,name,id,key.Length>0?key:Call.LocalKey(ordinal),Usage.Read(p.V("usage")))
+                    {HasResponse=key.Length>0,HasOwner=threadId!="",Effort=effort,ContextModel=name==""?context.Model??"":""};
+                Add(call,Usage.Read(p.V("thread_token_usage")),!modern);
+                modern = true;
+                if(at>last)last=at;
+                return;
             }
             if (kind != "event_msg") return;
-            last = at;
-            switch (p.S("type"))
+            if(at>last)last=at;
+            string eventTurn=p.S("turn_id");
+            string eventType=p.S("type");
+            if(started==null && eventType=="token_count")ObserveTurn(eventTurn,at);
+            string currentTurn=started!=null?turn:latestTurn;
+            bool sameTurn=eventTurn=="" || eventTurn==currentTurn;
+            switch (eventType)
             {
                 case "task_started":
-                    started = at; turn = p.S("turn_id"); intervals.Clear(); toolTime = 0;
+                    if(started!=null && eventTurn!="" && eventTurn==turn)break;
+                    ObserveTurn(eventTurn,at);
+                    if(at<latestTurnAt || eventTurn!="" && (latestTurn!=eventTurn || completed.ContainsKey(eventTurn)))break;
+                    started=at; turn=eventTurn; intervals.Clear(); toolTime=0;
                     if(turn=="")pendingUsage.Remove("");
                     activeProfile=profiles.TryGetValue(turn,out var profile)?profile:null;
-                    window = p.N("model_context_window", window); break;
+                    window = p.N("model_context_window", window); windowAt=at; break;
                 case "item_completed":
+                    if(!sameTurn || at<started)break;
                     if(p.V("item").S("type")=="AgentMessage"){
                         long count=p.N("content_token_count",p.V("item").N("content_token_count"));
                         long start=p.N("started_at_ms"),end=p.N("completed_at_ms");
-                        if(count>=16 && start>0 && end-start>=200)messages.Add(new(end,end-start,count));
+                        if(count>=16 && start>0 && end-start>=200 && (messages.Count==0 || end>messages[^1].End))
+                            messages.Add(new(end,end-start,count));
                     }
                     if (p.V("item").S("type") is "CommandExecution" or "McpToolCall" or "WebSearch" or "DynamicToolCall" or "ImageView") {
                         intervals.Add((p.N("started_at_ms"), p.N("completed_at_ms")));
@@ -233,7 +308,7 @@ class Ledger(Meta info)
                     }
                     break;
                 case "task_complete":
-                    if (started != null && p.S("turn_id") == turn){
+                    if (started != null && eventTurn == turn && at>=started){
                         pendingUsage.Remove(turn,out var totals);
                         if(turn!="")completed[turn]=turns.Count;
                         turns.Add(new(turn, at, p.N("duration_ms", -1), p.N("time_to_first_token_ms", -1), Tools, totals.Output, totals.Count));
@@ -241,18 +316,25 @@ class Ledger(Meta info)
                     }
                     break;
                 case "turn_aborted": case "task_aborted":
-                    if (p.S("turn_id") is "" || p.S("turn_id")==turn){
+                    if (sameTurn && at>=started){
                         pendingUsage.Remove(turn);
                         started=null;
                     }
                     break;
                 case "token_count":
-                    var info = p.V("info"); window = info.N("model_context_window", window);
+                    var info = p.V("info");
+                    long size=info.N("model_context_window",-1);
+                    if(sameTurn && at>=windowAt && size>=0){
+                        window=size; windowAt=at;
+                    }
                     var thread = Usage.Read(info.V("total_token_usage"));
                     // 新版同时写入 usage 和 count，两者不可相加。旧版仅使用递增快照。
-                    if (!modern && thread.Total > total.Total && info.V("last_token_usage").ValueKind == JsonValueKind.Object)
-                        Add(new(at,activeProfile?.Model??"",turn,"legacy-"+thread.Total,Usage.Read(info.V("last_token_usage")))
-                            {Effort=activeProfile?.Effort??""},thread);
+                    if (!modern && thread.Total > total.Total && info.V("last_token_usage").ValueKind == JsonValueKind.Object){
+                        var owner=eventTurn==""?currentTurn:eventTurn;
+                        var context=owner==turn?activeProfile:profiles.GetValueOrDefault(owner);
+                        Add(new(at,context?.Model??"",owner,"legacy-"+thread.Total,Usage.Read(info.V("last_token_usage")))
+                            {HasResponse=false,Effort=context?.Effort??""},thread);
+                    }
                     var limits = p.V("rate_limits");
                     if (limits.S("limit_id") is "" or "codex")
                     {
@@ -261,7 +343,9 @@ class Ledger(Meta info)
                             var item = limits.V(name);
                             if (item.V("used_percent").ValueKind != JsonValueKind.Number) continue;
                             var minutes = item.N("window_minutes");
-                            var q = Quota.Next(minutes == 300 ? shortQ : week, Math.Clamp(100 - item.V("used_percent").GetDouble(), 0, 100), item.N("resets_at"), minutes, at);
+                            var previous=minutes==300?shortQ:week;
+                            if(previous?.At>at)continue;
+                            var q = Quota.Next(previous, Math.Clamp(100 - item.V("used_percent").GetDouble(), 0, 100), item.N("resets_at"), minutes, at);
                             if (q.Minutes == 300) shortQ = q; if (q.Minutes == 10080) week = q;
                         }
                     }
@@ -297,7 +381,7 @@ static class Lines
 
     // 只在同步回调中使用缓冲区。历史汇总直接解析 UTF-8，不复制整行正文到 UTF-16。
     internal static long ReadUtf8(Stream stream,Action<ReadOnlyMemory<byte>> take,bool telemetry,
-        Action? advance=null,Func<bool>? inherited=null)
+        Action? advance=null,Func<bool>? inherited=null,long through=long.MaxValue)
     {
         long complete = stream.Position;
         byte[] buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(65536);
@@ -306,7 +390,7 @@ static class Lines
         try
         {
             int count;
-            while ((count = stream.Read(buffer, 0, buffer.Length)) > 0)
+            while (stream.Position<through && (count=stream.Read(buffer,0,(int)Math.Min(buffer.Length,through-stream.Position)))>0)
             {
                 int start = 0;
                 while (start < count)

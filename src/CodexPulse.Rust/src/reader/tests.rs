@@ -247,6 +247,85 @@ fn context_follows_latest_turn_without_lifecycle_events() {
 }
 
 #[test]
+fn explicit_totals_do_not_fill_unknown_inputs_outputs_or_costs() {
+    let path = fixture();
+    let file = line("session_meta", json!({"id":"root"}))
+        + &record("root", "a", "only", json!({"total_tokens":330}))
+        + &record("root", "a", "normal", usage(100))
+        + &record(
+            "root",
+            "b",
+            "extra",
+            json!({"input_tokens":10,"output_tokens":3,"total_tokens":15}),
+        );
+    append(&path, file.as_bytes());
+    let mut reader = Reader::new(path);
+    let snapshot = reader.poll().unwrap().unwrap();
+    let totals = snapshot.totals(&crate::model::UiState::default());
+    assert_eq!(snapshot.rows[0].tokens(), Some(330));
+    assert_eq!(snapshot.rows[0].input, None);
+    assert_eq!(snapshot.rows[0].body(), None);
+    assert!(!snapshot.rows[0].flagged());
+    assert_eq!(totals.tokens(), Some(465));
+    assert_eq!((totals.count, totals.priced, totals.missing()), (3, 1, 2));
+    assert_eq!(totals.cost(), snapshot.rows[1].cost());
+    assert_eq!(totals.cache_pct(), None);
+}
+
+#[test]
+fn missing_response_ids_are_distinct_even_with_the_same_timestamp() {
+    let path = fixture();
+    let own = record("root", "same", "", usage(100));
+    let named = record("root", "same", "real", usage(100));
+    let raw = line("session_meta", json!({"id":"root"})) + &own + &named + &own + &named;
+    append(&path, raw.as_bytes());
+    let mut reader = Reader::new(path);
+    let snapshot = reader.poll().unwrap().unwrap();
+    assert_eq!(snapshot.rows.len(), 3);
+    assert_eq!(snapshot.rows[2].step, 3);
+    assert_eq!(snapshot.rows[2].round, 1);
+    assert!(snapshot.rows.iter().all(|row| row.duration_ms.is_none()));
+    assert!(reader.poll().unwrap().is_none());
+}
+
+#[test]
+fn late_events_cannot_reset_the_current_window_or_latest_message_speed() {
+    let path = fixture();
+    let mut raw = line("session_meta", json!({"id":"root"}));
+    for (turn, window) in [("a", 400), ("b", 1000)] {
+        raw += &line(
+            "event_msg",
+            json!({"type":"task_started","turn_id":turn,"model_context_window":window}),
+        );
+    }
+    raw += &record("root", "b", "current", usage(200));
+    raw += &line(
+        "event_msg",
+        json!({"type":"token_count","turn_id":"a","info":{"model_context_window":500}}),
+    );
+    raw += &line(
+        "event_msg",
+        json!({"type":"item_completed","turn_id":"a","item":{"type":"AgentMessage"},
+            "content_token_count":90,"started_at_ms":1000,"completed_at_ms":3200}),
+    );
+    raw += &line(
+        "event_msg",
+        json!({"type":"task_started","turn_id":"a","model_context_window":300}),
+    );
+    raw += &line(
+        "event_msg",
+        json!({"type":"task_complete","turn_id":"b","time_to_first_token_ms":300}),
+    );
+    append(&path, raw.as_bytes());
+    let mut reader = Reader::new(path);
+    let snapshot = reader.poll().unwrap().unwrap();
+    assert_eq!(snapshot.sessions[0].context_tokens, Some(220));
+    assert_eq!(snapshot.sessions[0].context_window, Some(1000));
+    assert_eq!(snapshot.sessions[0].turn_first_ms, Some(300));
+    assert_eq!(snapshot.sessions[0].message_tps, None);
+}
+
+#[test]
 fn legacy_and_modern_counts_do_not_double_count() {
     let path = fixture();
     let u = usage(100);

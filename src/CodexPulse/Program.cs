@@ -133,7 +133,7 @@ static class Program
         }
         if(f.Current is Snapshot current){
             // 单独生成目标缩放倍率下的状态栏校样；数值仅用于排版回归。
-            var snap=current with {Messages=[new Decode(5000,5000,211)],Turns=[new Turn("sample",DateTime.Now,20000,14200,0,120,1)],Window=100, Calls=[new Call(DateTime.Now,"sample","turn","response",new Usage(80,45,2,0,82))]};
+            var snap=current with {Messages=[new Decode(5000,5000,211)],Turns=[new Turn("sample",DateTime.Now,20000,14200,0,120,1)],Window=100, LatestIndex=null,Calls=[new Call(DateTime.Now,"sample","turn","response",new Usage(80,45,2,0,82))]};
             var stages=new StackPanel{HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center};
             foreach(var (tokens,ms,pct) in new[]{(304,5600,60),(211,14200,82),(134,18000,88),(76,30000,95)}){
                 var sample=snap with {Messages=[new Decode(5000,5000,tokens)],Turns=[snap.Turns[0] with {Ttft=ms}],

@@ -321,7 +321,7 @@ impl Panel<'_> {
         let size = ((bottom - y) * 2 / 5).clamp(19, 29);
         let span = (right - left) / 3;
         for (i, (label, value, ink)) in [
-            ("总 Token", known(total_tokens(totals)), self.p.text),
+            ("总 Token", known(totals.tokens()), self.p.text),
             ("预估费用", cost_total(totals), self.p.accent),
             ("缓存命中率", percent(totals.cache_pct()), self.p.text),
         ]
@@ -485,7 +485,7 @@ impl Panel<'_> {
                         .checked_add_days(Days::new(u64::from(i)))
                         .unwrap_or(end_day);
                     // 空日期没有记录；已有记录但缺失用量时保留未知。
-                    (date, daily.get(&date).map_or(Some(0), total_tokens))
+                    (date, daily.get(&date).map_or(Some(0), Totals::tokens))
                 })
                 .collect();
             self.daily_bars([x, chart_top, end, chart_end], &values);
@@ -536,15 +536,10 @@ impl Panel<'_> {
             );
         }
         let mut ordered: Vec<_> = by.into_iter().collect();
-        ordered.sort_by(|(ka, a), (kb, b)| {
-            b.input
-                .saturating_add(b.output)
-                .cmp(&a.input.saturating_add(a.output))
-                .then(ka.cmp(kb))
-        });
+        ordered.sort_by(|(ka, a), (kb, b)| b.tokens().cmp(&a.tokens()).then(ka.cmp(kb)));
         let peak = ordered
             .iter()
-            .filter_map(|(_, t)| total_tokens(t))
+            .filter_map(|(_, t)| t.tokens())
             .max()
             .unwrap_or(0);
         let row_top = rank_top + 46;
@@ -552,7 +547,7 @@ impl Panel<'_> {
         let scroll = (self.ui.scroll.max(0) as usize).min(ordered.len().saturating_sub(max));
         for (i, (key, t)) in ordered.iter().skip(scroll).take(max).enumerate() {
             let y = row_top + i as i32 * 32;
-            let count = total_tokens(t);
+            let count = t.tokens();
             let label = match self.ui.usage_group {
                 Facet::Model => model_name(key),
                 Facet::Effort => effort_name(key),
@@ -884,7 +879,7 @@ impl Panel<'_> {
                 );
                 self.c.text(
                     [end - 238, y + 29, end - 88, y + 50],
-                    &format!("{} Token", known(total_tokens(totals))),
+                    &format!("{} Token", known(totals.tokens())),
                     12,
                     self.p.subtle,
                     false,
@@ -1055,12 +1050,6 @@ impl Panel<'_> {
     }
 }
 
-fn total_tokens(totals: &Totals) -> Option<u64> {
-    all_known(totals.input, totals.input_known, totals.count)
-        .zip(all_known(totals.output, totals.output_known, totals.count))
-        .map(|(input, output)| input.saturating_add(output))
-}
-
 fn local_date(ms: i64) -> Option<NaiveDate> {
     (ms > 0)
         .then(|| DateTime::from_timestamp_millis(ms))
@@ -1143,9 +1132,9 @@ mod tests {
             input: Some(240),
             ..Default::default()
         };
-        assert_eq!(total_tokens(&Totals::default()), None);
-        assert_eq!(total_tokens(&Totals::from_rows([&zero])), Some(0));
-        assert_eq!(total_tokens(&Totals::from_rows([&zero, &partial])), None);
+        assert_eq!(Totals::default().tokens(), None);
+        assert_eq!(Totals::from_rows([&zero]).tokens(), Some(0));
+        assert_eq!(Totals::from_rows([&zero, &partial]).tokens(), None);
     }
 
     #[test]

@@ -159,11 +159,12 @@ sealed class ContextMeter : Grid
 
     public void Update(Usage? u,long window,Composition? breakdown)
     {
-        if(u==null || window<=0){
+        if(u==null || u.MissingTotals>0 || window<=0){
             Clear();
             remaining.Text=freeLabel=freeDetail="";
             empty.Visibility=Visibility.Visible;
-            empty.Text=u==null?"首次调用完成后，这里会显示上下文用量。":"本次调用未记录上下文窗口大小。";
+            empty.Text=u==null?"首次调用完成后，这里会显示上下文用量。":
+                u.MissingTotals>0?"本次调用未记录完整用量。":"本次调用未记录上下文窗口大小。";
             legend.Height=34;
             track.ToolTip=null;
             return;
@@ -200,6 +201,6 @@ sealed class ContextMeter : Grid
         }
         UpdateReadout();
         var cache=u.CacheKnown?$"已缓存 {u.Cached:N0}   未缓存 {u.Input-u.Cached:N0}":"缓存未记录";
-        track.ToolTip=$"输入 {u.Input:N0}   {cache}\n缓存命中 {P(u.Hit)}   输出 {u.Output:N0}   其中推理 {u.Reasoning?.ToString("N0")??"—"}";
+        track.ToolTip=$"输入 {Exact(u.KnownInput)}   {cache}\n缓存命中 {P(u.Hit)}   输出 {Exact(u.KnownOutput)}   其中推理 {Exact(u.Reasoning)}";
     }
 }

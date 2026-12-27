@@ -4,36 +4,41 @@ using System.Windows.Media.Animation;
 
 namespace CodexPulse;
 
-sealed record ModelUsage(string Name, long Total, long Fresh, long Cached, long Output, long UnsplitInput)
+sealed record ModelUsage(string Name, long Total, long Fresh, long Cached, long Output, long Unsplit,int MissingTotals)
 {
-    public static ModelUsage From(string name, IEnumerable<Usage> rows)
+    public static ModelUsage From(string name, Usage sum)
     {
-        var sum=Usage.Sum(rows);
+        if(!sum.HasInput || !sum.HasOutput || sum.MissingTotals>0 || sum.Input+sum.Output!=sum.Total)
+            return new(name,sum.Total,0,0,0,sum.Total,sum.MissingTotals);
         return new(name,sum.Total,sum.CacheKnown?sum.Input-sum.Cached:0,
-            sum.CacheKnown?sum.Cached:0,sum.Output,sum.CacheKnown?0:sum.Input);
+            sum.CacheKnown?sum.Cached:0,sum.Output,sum.CacheKnown?0:sum.Input,sum.MissingTotals);
     }
 }
 
 // 各时段只保留汇总；推理属于输出，底部四格用非重叠口径展示。
 sealed record UsageBucket(DateTime Start, int Count, Usage Tokens, ModelUsage[] Models, UsageCost Cost)
 {
-    internal static UsageBucket[] Build(IEnumerable<Call> calls, DateTime since, int days, DateTime now)
+    internal sealed class Builder(DateTime start)
     {
-        var hourly = days == 1;
-        var groups = calls.ToLookup(c => hourly ? c.At.Hour : (c.At.Date - since).Days);
-        return Enumerable.Range(0, hourly ? now.Hour + 1 : days).Select(i =>
-        {
-            var rows = groups[i];
-            var usage = Usage.Sum(rows.Select(c=>c.U));
-            var models = rows.GroupBy(c => c.Profile)
-                .OrderByDescending(g => g.Sum(c => c.U.Total)).ToArray();
-            var shown = models.Take(models.Length>3 ? 2 : 3)
-                .Select(g => ModelUsage.From(ProfileName(g.Key,true),g.Select(c=>c.U))).ToList();
+        readonly Dictionary<ModelProfile,Usage.Accumulator> profiles=[];
+        UsageCost cost;
+        Usage.Accumulator tokens;
+        int count;
+        public void Add(ModelProfile profile,Usage usage,UsageCost price){
+            count++;
+            cost+=price;
+            tokens.Add(usage);
+            ref var model=ref CollectionsMarshal.GetValueRefOrAddDefault(profiles,profile,out _);
+            model.Add(usage);
+        }
+        public UsageBucket Finish(){
+            var models=profiles.OrderByDescending(g=>g.Value.Total).ToArray();
+            var shown=models.Take(models.Length>3?2:3)
+                .Select(g=>ModelUsage.From(ProfileName(g.Key,true),g.Value.Value)).ToList();
             if (models.Length>3)
-                shown.Add(ModelUsage.From($"其他 {models.Length-2} 种组合",models.Skip(2).SelectMany(g=>g).Select(c=>c.U)));
-            return new UsageBucket(hourly ? since.AddHours(i) : since.AddDays(i), rows.Count(), usage,
-                shown.ToArray(), UsageCost.Sum(rows));
-        }).ToArray();
+                shown.Add(ModelUsage.From($"其他 {models.Length-2} 种组合",Usage.Sum(models.Skip(2).Select(g=>g.Value.Value))));
+            return new(start,count,tokens.Value,shown.ToArray(),cost);
+        }
     }
 }
 
@@ -109,9 +114,11 @@ sealed class UsageTrend : Grid
         axis.Children.Add(highlight);
         title = Row(SectionHeading("M2 2 V14 H15 M4 10 L7 7 10 9 14 4","用量趋势"), Gap(7), T(hourly ? "今天" : $"近 {data.Length} 天", 12, Muted));
         title.HorizontalAlignment = HorizontalAlignment.Left;
-        hint = T(series[peak] == 0 ? "暂无用量" :
+        bool partial=buckets.Any(b=>b.Tokens.MissingTotals>0);
+        hint = T(partial ? "仅统计已知总量" : series[peak] == 0 ? "暂无用量" :
             (hourly ? $"按小时 · {data.Length} 个时段" : "按天") + "  ·  悬停查看", 11.5, Muted);
-        var tag = T($"峰值  {Label(peak)}  ·  {K(series[peak])}", 11, Dark ? "#C5DFFF" : "#274868", true);
+        var top=data[peak].Tokens;
+        var tag = T($"{(partial?"已知峰值":"峰值")}  {Label(peak)}  ·  {Recorded(top.Total,top.MissingTotals)}", 11, Dark ? "#C5DFFF" : "#274868", true);
         peakTag = Box(tag, Dark ? "#29425D" : "#E5EFF9", 0, 6);
         peakTag.Padding = new(7, 2, 7, 2);
         tail=new System.Windows.Shapes.Path{Data=Geometry.Parse("M0 0 L6 5 Q8 7 10 5 L16 0"),Stroke=inspector.Edge,
@@ -546,7 +553,7 @@ sealed class UsageTrend : Grid
     static FrameworkElement Meter(ModelUsage m,long total)
     {
         var bar = new Grid { Height=3, Background=B(Line) };
-        foreach (var (n,color) in new[]{(m.Fresh,Fresh),(m.Cached,Cache),(m.UnsplitInput,Slate),(m.Output,Output)})
+        foreach (var (n,color) in new[]{(m.Fresh,Fresh),(m.Cached,Cache),(m.Unsplit,Slate),(m.Output,Output)})
         {
             if (n<=0) continue;
             bar.ColumnDefinitions.Add(new(){Width=new(n,GridUnitType.Star)});
@@ -567,7 +574,7 @@ sealed class UsageTrend : Grid
         var u = item.Tokens;
         var time=T(When(item),11,Muted);
         var head = Pair(time,T($"{item.Count:N0} 次",11,Muted,true));
-        var amount = T(K(u.Total),16,Ink,true);
+        var amount = T(Recorded(u.Total,u.MissingTotals),16,Ink,true);
         var cost = item.Cost;
         var price = T((cost.Partial?"部分 ":"")+cost.Dollars,12,cost.Priced==0?Muted:Cache,true);
         var total = Pair(Row(amount,Gap(4),T("TOKEN",10,Muted,true)),price);
@@ -580,17 +587,17 @@ sealed class UsageTrend : Grid
             {
                 var share = u.Total > 0 ? (double)model.Total/u.Total : 0;
                 var label = ModelLabel(model.Name);
-                var ratio = T(P(100*share),10.5,Muted);
+                var ratio = T(u.Total<=0 || u.MissingTotals>0?"—":P(100*share),10.5,Muted);
                 ratio.TextAlignment = TextAlignment.Right;
                 ratio.Width = 43;
-                models.Children.Add(Stack(Gap(compact?2:5),Pair(label,Row(Gap(5),T(K(model.Total),11.5,Ink,true),ratio)),
+                models.Children.Add(Stack(Gap(compact?2:5),Pair(label,Row(Gap(5),T(Recorded(model.Total,model.MissingTotals),11.5,Ink,true),ratio)),
                     Gap(compact?1:2.5),Meter(model,u.Total)));
             }
             FrameworkElement Part(string label, long? count, string color) =>
                 Stack(Row(Dot(color),Gap(3),T(label,10,Muted)),Gap(1),T(count is long n?K(n):"—",11.5,Ink,true));
-            var parts=Cells((-1,u.CacheKnown?Part("新输入",u.Input-u.Cached,Fresh):Part("总输入",u.Input,Slate)),
+            var parts=Cells((-1,u.CacheKnown?Part("新输入",u.Input-u.Cached,Fresh):Part("总输入",u.KnownInput,Slate)),
                 (-1,Part("缓存",u.CacheKnown?u.Cached:null,Cache)),(-1,Part("推理",u.Reasoning,Reason)),
-                (-1,u.Body is long body?Part("其余输出",body,Output):Part("总输出",u.Output,Output)));
+                (-1,u.Body is long body?Part("其余输出",body,Output):Part("总输出",u.KnownOutput,Output)));
             if(compact){
                 var divider=new Border { Width=1,Background=B(Line),Margin=new(0,2,0,2) };
                 rows.Children.Add(Stack(Gap(2),parts));

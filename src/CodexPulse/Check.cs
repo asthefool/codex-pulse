@@ -11,18 +11,82 @@ static class Check
             foreach(var item in Elements(child))yield return item;
         }
     }
+    static UsageBucket[] Buckets(Call[] calls,int days,DateTime now)
+    {
+        var sample=new Snapshot(new("test","","测试","项目","",""),calls,[],[],Usage.Sum(calls.Select(c=>c.U)),
+            0,null,null,null,0,now,0,[]);
+        return new UsageReport(new("test",[sample],1,""),days,now).Buckets;
+    }
+    static void RollupRegression()
+    {
+        var now=new DateTime(2026,1,9,16,30,0);
+        var incomplete=Usage.Read(JsonSerializer.SerializeToElement(new{input_tokens=300}));
+        var totalOnly=Usage.Read(JsonSerializer.SerializeToElement(new{total_tokens=91}));
+        string[] models=["gpt-6.2-sol","gpt-6.3-astra","other"];
+        string[] levels=["medium","high","persistent",""];
+        // 三代会话逆序到达。独立请求可以同刻同量，继承的请求也可能以新的时间戳重放。
+        Call[] Rows(string id)=>Enumerable.Range(0,32*12).Select(i=>{
+            int n=271990+i;
+            var u=i%17==1?incomplete:i%17==2?totalOnly:new Usage(n,n-200,i,0,n+i);
+            bool local=i%11==0;
+            return new Call(now.Date.AddDays(-(i/12)).AddHours(2*(i%12)),models[i%3],"t"+i,
+                local?Call.LocalKey(i):id+i,u){HasResponse=!local,Effort=levels[(i/3)%4]};
+        }).ToArray();
+        Snapshot Session(string id,string parent,Call[] calls)=>new(new(id,"",id,id=="z"?"x":"y",parent,""),
+            calls,[],[],Usage.Sum(calls.Select(c=>c.U)),0,null,null,null,0,now,0,[]);
+        var main=Rows("z");var child=Rows("m");var leaf=Rows("a");
+        var root=Session("z","",main);
+        var middle=Session("m","z",[main[3],main[^1] with{At=now},..child]);
+        var grandchild=Session("a","m",[child[6],main[3],..leaf]);
+        var frame=new Frame("z",[grandchild,middle,root],3,"");
+        var steps=new CallIndex(root,frame).Steps;
+        Require(steps.Length==main.Length*3 && steps.Single(c=>c.Call.Response==child[6].Response).Source.Id=="m",
+            "三代代理按源响应去重，编号和刷新次序不改变归属");
+        var pinned=new CallIndex(middle,frame);
+        var lastAgent=new CallIndex(grandchild,frame);
+        Require(pinned.Steps.Length==child.Length+leaf.Length && pinned.Labels.Count==2 &&
+            !pinned.Labels.ContainsKey("z") && lastAgent.Steps.Select(s=>s.Call).ToHashSet().SetEquals(leaf) &&
+            lastAgent.Labels.Count==1 && lastAgent.Steps.All(s=>s.Agent==0),
+            "单独查看子代理时仍核对上级的继承副本，祖先的步骤和标签不进入筛选");
+        var delayed=frame with{All=[grandchild,middle]};
+        var waiting=new CallIndex(middle,delayed);
+        Require(waiting.Steps.Length==child.Length+leaf.Length+2 && !waiting.Matches(middle,frame) &&
+            pinned.Matches(middle,frame with{All=[root with{Last=now.AddSeconds(2)},grandchild,middle]}) &&
+            !pinned.Matches(middle,frame with{All=[root with{Calls=[]},grandchild,middle]}),
+            "祖先日志缺失时不猜测继承，晚到或重读后重建明细，纯进度更新复用索引");
+        foreach(int days in new[]{1,7,14,30}){
+            bool Inside(Call c)=>c.At>=now.Date.AddDays(1-days) && c.At<=now;
+            var rows=main.Concat(child).Concat(leaf).Where(Inside).ToArray();
+            var report=new UsageReport(frame,days,now);
+            var detail=new CallTotals(steps.Where(s=>Inside(s.Call)));
+            long total=rows.Sum(c=>c.U.Total);
+            int missing=rows.Count(c=>c.U.MissingTotals>0);
+            var price=UsageCost.Sum(rows);
+            Require(report.Count==rows.Length && report.Tokens.Total==total && report.Tokens.MissingTotals==missing &&
+                report.Cost==price && detail.Count==rows.Length && detail.Cost==price && detail.Usage==report.Tokens &&
+                report.Hours.Sum(d=>d.Sum())==total && report.MissingByHour.Sum(d=>d.Sum())==missing &&
+                report.Buckets.Sum(b=>b.Count)==rows.Length && report.Buckets.Sum(b=>b.Tokens.Total)==total &&
+                report.Buckets.Sum(b=>b.Cost.Usd)==price.Usd && report.Buckets.Sum(b=>b.Cost.Missing)==price.Missing &&
+                report.Buckets.All(b=>b.Models.Sum(m=>m.Total)==b.Tokens.Total &&
+                    b.Models.All(m=>m.Fresh+m.Cached+m.Output+m.Unsplit==m.Total)) &&
+                report.Ranks.All(r=>r.Sum(g=>g.Tokens)==total && r.Sum(g=>g.Calls)==rows.Length &&
+                    r.Sum(g=>g.MissingTotals)==missing && r.Sum(g=>g.Cost.Usd)==price.Usd &&
+                    r.Sum(g=>g.Cost.Priced)==price.Priced && r.Sum(g=>g.Cost.Missing)==price.Missing),
+                $"近 {days} 天跨页明细、时段、热力图和四种排行与独立原始请求一致");
+        }
+    }
     static void UsageRegression()
     {
         var day = new DateTime(2026, 1, 1);
         var calls = Enumerable.Range(1,4).Select(i =>
             new Call(day.AddHours(2), $"model-{i}", "test", $"response-{i}",
                 new Usage(90*i, 60*i, 10*i, 3*i, 100*i))).ToArray();
-        var bins = UsageBucket.Build(calls,day,1,day.AddHours(3));
+        var bins = Buckets(calls,1,day.AddHours(3));
         Require(bins.Length==4 && bins[0].Count==0 && bins[2].Count==4 &&
             bins[2].Tokens==new Usage(900,600,100,30,1000), "按小时汇总及空时段");
         Require(bins[2].Models.Length==3 && bins[2].Models[0].Name=="model-4 (未记录)" &&
             bins[2].Models.Sum(m=>m.Total)==1000, "模型占比合并尾项");
-        var weekly=UsageBucket.Build(calls,day.AddDays(-6),7,day.AddHours(3));
+        var weekly=Buckets(calls,7,day.AddHours(3));
         Require(weekly[6].Tokens==bins[2].Tokens && weekly[0].Start.Year==2025, "跨年日期和用量");
 
         var regular = calls[0] with { Model="gpt-6.3-astra", U=new(272000,200000,1000,800,273000) };
@@ -31,9 +95,27 @@ static class Check
         var zero=Usage.Read(JsonSerializer.SerializeToElement(new{output_tokens=1000,reasoning_output_tokens=0}));
         var unknown=Usage.Read(JsonSerializer.SerializeToElement(new{input_tokens=300,output_tokens=15}));
         var invalid=Usage.Read(JsonSerializer.SerializeToElement(new{input_tokens=2,cached_input_tokens=3,output_tokens=1}));
-        var mixedBucket=UsageBucket.Build([regular,regular with{U=unknown}],day,1,day.AddHours(3))[2];
+        var totalOnly=Usage.Read(JsonSerializer.SerializeToElement(new{total_tokens=330}));
+        var noOutput=Usage.Read(JsonSerializer.SerializeToElement(new{input_tokens=20,cached_input_tokens=0}));
+        var measuredZero=Usage.Read(JsonSerializer.SerializeToElement(new{input_tokens=0,cached_input_tokens=0,output_tokens=0,reasoning_output_tokens=0}));
+        var totalStep=new CallStep(new("s","","","","",""),0,1,1,regular with{U=totalOnly},null,false,null);
+        var totalOnlyCalls=new CallTotals([totalStep]);
+        Require(totalOnlyCalls.Tokens==330 && totalOnlyCalls.Cost.Missing==1 && totalOnlyCalls.Hit<0 &&
+            totalOnlyCalls.Body==null,"只有总量的记录保留实测 Token，不推算分项和价格");
+        Require(new RequestSample("s","",regular.Model,0,0,9200,9000).For("s",totalStep.Call)==null &&
+            new RequestSample("s","",regular.Model,0,0,9200,9000).For("s",totalStep.Call with{U=measuredZero})!=null,
+            "未记录的输入输出不与零用量请求匹配，避免虚假计时和异常");
+        var partial=Usage.Sum([totalOnly,noOutput,measuredZero]);
+        Require(noOutput is {KnownInput:20,KnownOutput:null,MissingTotals:1} &&
+            measuredZero is {KnownInput:0,KnownOutput:0,MissingTotals:0} &&
+            partial is {KnownInput:null,KnownOutput:null,Total:330,MissingTotals:1} &&
+            UI.Tokens(totalOnly.KnownInput)=="—" && UI.Tokens(measuredZero.KnownInput)=="0" &&
+            UI.Recorded(0,1)=="—" && UI.Recorded(0,0)=="0" && UI.Recorded(330,1)=="≥330" &&
+            UI.Recorded(1999,1)=="≥"+UI.K(1900) && UI.Recorded(1_999_900,1)=="≥"+UI.K(1_990_000),
+            "缺少分项不冒充真实零值，有总量的步骤参与合计");
+        var mixedBucket=Buckets([regular,regular with{Response="unknown",U=unknown}],1,day.AddHours(3))[2];
         Require(unknown.Hit<0 && invalid.Hit<0 && mixedBucket.Tokens.Hit<0 && mixedBucket.Tokens.Body==null &&
-            mixedBucket.Cost.Missing==1 && mixedBucket.Models is [{UnsplitInput:272300,Fresh:0,Cached:0}],
+            mixedBucket.Cost.Missing==1 && mixedBucket.Models is [{Unsplit:272300,Fresh:0,Cached:0}],
             "缺失或冲突的缓存不能视为零，时段仍保留总量");
         var unknownParts=MetricTip.Segments(unknown,800);
         Require(unknownParts.Sum(part=>part.count)==800 && unknownParts[0].name=="输入合计" &&
@@ -53,7 +135,7 @@ static class Check
         var mixed=UsageCost.Sum([regular,sol,calls[0]]);
         Require(mixed.Usd==.87m && mixed.Partial && mixed.Priced==2 && mixed.Missing==1 &&
             UsageCost.Sum([calls[0]]).Dollars=="未定价" && UsageCost.Sum([]).Dollars=="—","混合计价、未知模型和空时段");
-        var costBins=UsageBucket.Build([regular,sol,calls[0]],day,1,day.AddHours(3));
+        var costBins=Buckets([regular,sol with{Response="sol"},calls[0] with{Response="other"}],1,day.AddHours(3));
         Require(costBins[2].Cost==mixed && costBins[2].Models.Sum(m=>m.Fresh+m.Cached+m.Output)==
             costBins[2].Tokens.Total,"时段价格和模型分段同源");
         var previous=sol with{At=day.AddMinutes(-1),Response="past"};
@@ -83,9 +165,42 @@ static class Check
         var week=new UsageReport(family,7,later.At);
         Require(week.Count==4 && week.Hours[5][23]==previous.U.Total && week.Buckets.Sum(b=>b.Count)==4 &&
             week.Cost==UsageCost.Sum([previous,regular,later,childCall]),"跨年用量按本地日期入桶，未来记录到点后可见");
+        var reversed=family with{All=[child,main]};
+        var reordered=new UsageReport(reversed,1,clock);
+        Require(reordered.Ranks[3].Single(r=>r.Name=="主").Cost==UsageCost.ForCall(regular) &&
+            reordered.Ranks[3].Single(r=>r.Name=="子").Cost==UsageCost.ForCall(childCall) &&
+            reordered.Cost==report.Cost,"子会话先刷新时，继承记录仍归属主会话");
+        var replay=new CallIndex(main,reversed).Steps;
+        Require(replay.Count(x=>x.Call.Response==regular.Response)==1 &&
+            replay.Single(x=>x.Call.Response==regular.Response).Source.Id=="main" &&
+            new CallTotals(replay).Cost==week.Cost,"任务明细与历史统计对继承响应只计一次");
+        var partialRows=new[]{regular,regular with{Response="only",U=totalOnly},
+            sol with{Response="partial",U=noOutput},sol with{Response="zero",U=measuredZero}};
+        var incomplete=main with{Calls=partialRows,Turns=[]};
+        var known=new UsageReport(new("main",[incomplete],1,""),1,clock);
+        var subtotal=new CallTotals(new CallIndex(incomplete,null).Steps);
+        Require(known.Count==4 && known.Tokens==subtotal.Usage && known.Tokens.Total==273330 &&
+            known.Tokens.MissingTotals==1 && known.Cost==subtotal.Cost && known.Cost.Missing==2 &&
+            known.Hours[0][2]==273330 && known.MissingByHour[0][2]==1 &&
+            known.Buckets[2].Tokens==known.Tokens && known.Buckets[2].Cost==known.Cost &&
+            known.Ranks.All(r=>r.Sum(x=>x.MissingTotals)==1 && r.Sum(x=>x.Tokens)==273330),
+            "部分总量的统计、排行、热力图和当前任务汇总保持一致");
+        var paced=main with{
+            Calls=[regular,regular with{Response="zero",Turn="zero",U=measuredZero},
+                regular with{Response="missing",Turn="missing",U=noOutput}],
+            Turns=[new("test",clock,4000,200,0,1000,1),new("zero",clock,1000,0,0,0,1),
+                new("missing",clock,2000,-1,0,null,1)]};
+        var stats=new UsageReport(new("main",[paced],1,""),1,clock);
+        Require(stats.Models is [{Count:3,Speed:200,Median:100}] && Turn.AverageSpeed(paced.Turns)==200 &&
+            Turn.AverageSpeed([paced.Turns[1]])==0 && Turn.AverageSpeed([paced.Turns[2]])<0,
+            "会话和模型轮均速对真实零值计入时长，缺失输出整轮排除");
+        double[] series=[100,10,-1,double.NaN,0,20,double.PositiveInfinity,30];
+        Require(UI.Recent(series,4,x=>x).SequenceEqual([10d,0,20,30]) &&
+            UI.Recent(paced.Turns,18,t=>t.Ttft).SequenceEqual([200d,0]),
+            "首字和速度从尾部取有效样本，保留先后顺序和零值");
         TipMotionRegression();
         var longModel=calls[0] with{Model="gpt-example-very-long-model-name-2026-12",Effort="persistent"};
-        var dense=UsageBucket.Build([longModel,calls[1],calls[2]],day,1,day.AddHours(3));
+        var dense=Buckets([longModel,calls[1],calls[2]],1,day.AddHours(3));
         foreach(var size in new[]{new Size(470,390),new Size(470,320)}){
             var sample=new UsageTrend(dense,true,null,false){VerticalAlignment=VerticalAlignment.Bottom};
             var panel=new Grid{Children={sample,sample.Details}};
@@ -127,7 +242,7 @@ static class Check
                 Require(Top(chart.SampleX(i),60)>chart.ActualHeight+24,"上部图表跨高峰不翻边或遮挡横轴");
             trend.Chart.InspectAt(-1);
         }
-        foreach (var data in new[]{ bins, weekly, UsageBucket.Build([],day,1,day) })
+        foreach (var data in new[]{ bins, weekly, Buckets([],1,day) })
         {
             var trend=new UsageTrend(data,data!=weekly,null,false);
             var host=new Grid {Children={trend,trend.Details}};
@@ -313,7 +428,9 @@ static class Check
     {
         var current=data.Current!;
         var longCall=current.Latest! with{Model="gpt-example-very-long-model-name-2026-12",Effort="persistent"};
-        data=data with{All=[current with{Calls=[..current.Calls[..^1],longCall]}]};
+        var timing=new RequestSample(current.Info.Id,"",longCall.Model,longCall.U.Input,longCall.U.Output,65432,2100);
+        data=data with{All=[current with{Calls=[..current.Calls[..^1],longCall]}],
+            Timings=new Dictionary<string,RequestSample>{{longCall.Response,timing}}};
         bool theme=UI.Dark;
         foreach(bool dark in new[]{false,true})
         foreach(double scale in new[]{1d,1.25,1.5,2}){
@@ -352,6 +469,28 @@ static class Check
                 var image=new System.Windows.Media.Imaging.RenderTargetBitmap((int)Math.Ceiling(size.Width*scale),
                     (int)Math.Ceiling(size.Height*scale),96*scale,96*scale,PixelFormats.Pbgra32);
                 image.Render(root);
+                void Press(FrameworkElement e){
+                    e.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice,Environment.TickCount,MouseButton.Left)
+                        {RoutedEvent=UIElement.MouseLeftButtonUpEvent});
+                    root.UpdateLayout();
+                }
+                Press(visible[0]);
+                var table=(CallTable)Panels.Pages(dashboard).Body(1)!;
+                var texts=Elements(table).OfType<TextBlock>().Where(t=>t.ActualWidth>0).ToArray();
+                var effort=texts.Single(t=>t.Text==" (持续)");
+                var total=texts.Single(t=>t.Text==$"总计 {longCall.U.Total:N0} Token");
+                var duration=texts.Single(t=>t.Text.StartsWith("本步耗时  "));
+                var close=Elements(table).OfType<Border>().Single(b=>System.Windows.Automation.AutomationProperties.GetName(b)=="收起详情");
+                double Left(FrameworkElement e)=>e.TranslatePoint(new Point(),root).X;
+                double Right(FrameworkElement e)=>Left(e)+e.ActualWidth;
+                var button=close.TranslatePoint(new Point(close.ActualWidth/2,close.ActualHeight/2),root);
+                Require(effort.ActualWidth>0 && Right(effort)<=Left(total) && Right(total)<=Left(duration) &&
+                    Right(duration)<=Left(close) && Right(close)<=size.Width &&
+                    VisualTreeHelper.HitTest(root,button)?.VisualHit is {} target && (target==close || close.IsAncestorOf(target)),
+                    "窄屏详情保留思考档位、总量和耗时，关闭按钮可点 "+scale+" "+size);
+                image.Render(root);
+                Press(close);
+                Require(!table.DetailsOpen,"缩放后关闭单步详情");
             }
         }
         UI.Dark=theme;
@@ -857,7 +996,7 @@ static class Check
             Require(Show(1)==table && Values(table.Rows.Children[0]).SequenceEqual([cost,UI.Rate(top.Speed),input]),
                 "计时补入后按设置位置恢复速度");
             Click(Button("按轮查看"));
-            Require(Values(Button($"{top.Tag} 第 {top.Round} 轮")).SequenceEqual([UI.K(round.Input),round.Count.ToString()]),
+            Require(Values(Button($"{top.Tag} 第 {top.Round} 轮")).SequenceEqual([UI.Tokens(round.Input),round.Count.ToString()]),
                 "轮次独立列顺序");
             Click(Button("总汇总"));
             Require(table.SummaryTotals is {} sum && sum.Count==total.Count && sum.Cost==total.Cost &&
@@ -938,7 +1077,7 @@ static class Check
         Feed("event_msg",new{type="task_complete",turn_id="b",duration_ms=1000});
         var finished=ledger.Freeze();
         Require(finished.Turns is [{Id:"b",Count:1,Output:20,Speed:20}],"旧轮补录不影响本轮速度");
-        var bin=UsageBucket.Build(s.Calls,at.LocalDateTime.Date,1,at.LocalDateTime)[^1];
+        var bin=Buckets(s.Calls,1,at.LocalDateTime)[^1];
         Require(bin.Models.Length==2 && bin.Models[0].Total==240 && bin.Models[1].Total==120 &&
             bin.Cost==UsageCost.Sum(s.Calls.Select(c=>c with{Effort=""})) && bin.Cost.Priced==3,"同模型按档位分组不改变计价");
         Start("c");Add("c","missing");Add("a","other","gpt-6.2-sol");Add("b","blank","");
@@ -991,8 +1130,189 @@ static class Check
         child.Consume(Line("compacted",new{}));
         var compact=child.Freeze();
         child.Consume(Line("token_usage_record",new{turn_id="c",thread_id="child",model,usage,response_id="after"}));
-        Require(compact.Tools==0 && compact.Compacts[0].After==0 && child.Freeze().Compacts[0].After==120 &&
+        Require(compact.Tools==0 && compact.Compacts[0] is {Waiting:true,After:null} && child.Freeze().Compacts[0].After==120 &&
             initial.Calls.Length==1,"新轮清零，压缩后补写不污染先前快照");
+    }
+
+    static void LedgerRegression()
+    {
+        var at=new DateTimeOffset(new DateTime(2026,1,6,10,0,0,DateTimeKind.Local));
+        const string model="gpt-6.3-astra";
+        var ledger=new Ledger(new("s","","测试","项目","",""));
+        static object Tokens(int input=100)=>new{input_tokens=input,cached_input_tokens=60,
+            output_tokens=20,reasoning_output_tokens=4,total_tokens=input+20};
+        string Line(int sec,string type,object payload)=>JsonSerializer.Serialize(new{timestamp=at.AddSeconds(sec),type,payload});
+        void Event(int sec,object payload)=>ledger.Consume(Line(sec,"event_msg",payload));
+        void Start(int sec,string id)=>Event(sec,new{type="task_started",turn_id=id,model_context_window=1000});
+        void End(int sec,string id)=>Event(sec,new{type="task_complete",turn_id=id,duration_ms=2000});
+        void Count(int sec,int total=120,string source="s")=>Event(sec,new{type="token_count",thread_id=source,
+            info=new{last_token_usage=Tokens(),total_token_usage=new{total_tokens=total}}});
+        void Add(int sec,string id,string response,int input,int total)=>ledger.Consume(Line(sec,"token_usage_record",
+            new{thread_id="s",turn_id=id,response_id=response,model,usage=Tokens(input),thread_token_usage=new{total_tokens=total}}));
+
+        // 旧式计数先落盘，下一次刷新才读到同一请求的响应 ID 和计时。
+        Start(0,"a");Count(1);Count(1);End(2,"a");
+        var before=ledger.Freeze();
+        Add(3,"a","real",100,120);Add(3,"a","real",100,120);Count(4);
+        var current=ledger.Freeze();
+        var frame=new Frame("s",[current],1,""){Timings=new Dictionary<string,RequestSample>{
+            ["real"]=new("s","",model,100,20,1000,200)}};
+        var report=new UsageReport(frame,1,at.AddHours(1).LocalDateTime);
+        Require(before.Calls is [{Response:"legacy-120"}] && current.Calls is [{Response:"real"}] &&
+            !ReferenceEquals(before.Calls,current.Calls) && current.Turns is [{Count:1,Output:20}] &&
+            StablePrefix(before.Calls,current.Calls) && !StablePrefix(current.Calls,before.Calls) &&
+            !StablePrefix(before.Calls,[current.Calls[0] with{Turn="other"}]) &&
+            new CallIndex(current,frame).Steps is [{Number:1,Speed:20}] && report.Count==1 &&
+            report.Tokens.Total==120 && report.Cost==UsageCost.ForCall(current.Calls[0]),
+            "旧版快照先到时按轮次、累计和分项核对，同一步补齐响应和计时，不重计");
+        foreach(var (turn,input,total) in new[]{("b",100,120),("a",101,120),("a",100,240)}){
+            ledger=new(before.Info);Start(0,"a");Count(1);Add(2,turn,"different",input,total);
+            Require(ledger.Freeze().Calls.Length==2,"轮次、分项或累计不同的请求保留独立步骤");
+        }
+        ledger=new(before.Info);
+        Start(0,"a");Count(1,source:"other");End(2,"a");
+        Require(ledger.Freeze().Calls.Length==0,"其他会话的事件不能污染当前会话计数");
+        Snapshot Owned(string id,string parent){
+            var source=new Ledger(new(id,"",id,"项目",parent,""));
+            source.Consume(Line(1,"token_usage_record",new{thread_id=id,turn_id="t",model,
+                response_id="shared",usage=Tokens()}));
+            return source.Freeze();
+        }
+        var owned=Owned("root","");
+        var agent=Owned("agent","root");
+        var independent=new Frame("root",[agent,owned],2,"");
+        var distinct=new UsageReport(independent,1,at.AddHours(1).LocalDateTime);
+        var timing=new RequestSample("","",model,100,20,2000,1000);
+        CallStep[] WithTiming(RequestSample sample)=>new CallIndex(owned,independent with{
+            Timings=new Dictionary<string,RequestSample>{{"shared",sample}}}).Steps;
+        Require(distinct.Count==2 && distinct.Tokens.Total==240 &&
+            WithTiming(timing) is [{Timing:null},{Timing:null}] &&
+            WithTiming(timing with{Session="agent"}) is [{Timing:null},{Source.Id:"agent",Speed:16}],
+            "明确属于不同会话的同名响应都要保留，计时必须能核对归属");
+        Require(new CallIndex(agent,independent with{Timings=new Dictionary<string,RequestSample>{{"shared",timing}}})
+            .Steps is [{Source.Id:"agent",Timing:null}],"单独选择子代理也不能借用冲突的无归属计时");
+        foreach(bool legacy in new[]{true,false}){
+            Snapshot Sample(string id,string parent){
+                ledger=new(new(id,"",id,"项目",parent,""));
+                Start(0,"a");
+                if(legacy)Count(1,source:id);
+                else ledger.Consume(Line(1,"token_usage_record",new{thread_id=id,turn_id="a",model,usage=Tokens()}));
+                return ledger.Freeze();
+            }
+            var root=Sample("parent","");
+            var child=Sample("child","parent");
+            var family=new Frame("parent",[child,root],2,"");
+            var totals=new UsageReport(family,1,at.AddHours(1).LocalDateTime);
+            Require(totals.Count==2 && totals.Tokens.Total==240 && totals.Ranks[3].Length==2 &&
+                new CallTotals(new CallIndex(root,family).Steps).Cost==totals.Cost,
+                "同刻同用量但没有响应 ID 的两次独立调用不可跨会话去重");
+        }
+
+        ledger=new(before.Info);
+        Start(0,"a");Add(1,"a","first",100,120);End(2,"a");
+        Start(3,"b");Add(4,"b","current",200,340);End(5,"b");
+        var original=ledger.Freeze();
+        Add(6,"a","late",70,430);
+        var late=ledger.Freeze();
+        Require(late.Latest?.Response=="current" && late.Context==22 && late.Total.Total==430 &&
+            late.Calls.Length==3 && late.Turns is [{Count:2,Output:40},{Count:1,Output:20}] &&
+            original.Turns[0].Output==20 && original.Calls.Length==2 && UI.Model(late)==UI.Model(original),
+            "早先轮次迟到时保留当前上下文、原步号和已发布快照");
+        Add(7,"b","new",300,750);Add(3,"b","old",110,250);
+        var reordered=ledger.Freeze();
+        Require(reordered.Latest?.Response=="new" && reordered.Context==32 && reordered.Total.Total==750 &&
+            reordered.Last==at.AddSeconds(7).LocalDateTime && reordered.Calls.Length==5,
+            "同轮乱序不回退上下文、累计用量或最近活动");
+        ledger=new(before.Info);
+        Add(0,"a","first",100,120);Add(0,"b","second",200,340);Add(1,"a","late",70,430);
+        Require(ledger.Freeze().Latest?.Response=="second","缺少生命周期事件且时间相同时按轮次首次出现顺序判断");
+
+        var index=new ContextIndex(before.Info);
+        string Item(string text)=>Line(0,"response_item",new{type="message",role="assistant",content=text})+"\n";
+        string Mark(string id)=>Line(1,"token_usage_record",new{thread_id="s",response_id=id})+"\n";
+        string first=Item("hello world")+Mark("second")+Item("hello")+Mark("late");
+        string rest=Mark("second")+Item("hello")+Mark("next");
+        using var stream=new MemoryStream(System.Text.Encoding.UTF8.GetBytes(first+rest));
+        long boundary=System.Text.Encoding.UTF8.GetByteCount(first);
+        var reading=index.Read(stream,ledger.Freeze(),boundary);
+        Require(reading is {Response:"second"} && reading.Counts[1]==2 && index.Offset==boundary,
+            "分类只取当前响应的边界，忽略文件尾部的旧轮记录和下一帧内容");
+        Add(2,"b","next",300,750);
+        Require(index.Read(stream,ledger.Freeze(),stream.Length) is {Response:"next"} next &&
+            next.Counts[1]==4 && reading!.Counts[1]==2,"分类续读与用量同步，不改写旧快照");
+
+        ledger=new(before.Info);
+        index=new(before.Info);
+        string anonymous=Line(1,"token_usage_record",new{thread_id="s",turn_id="same",model,usage=Tokens()})+"\n";
+        string tied=Item("hello")+anonymous+Item("hello world")+anonymous;
+        using var tiedStream=new MemoryStream(System.Text.Encoding.UTF8.GetBytes(tied));
+        ledger.Read(tiedStream);
+        var tiedCalls=ledger.Freeze();
+        Require(tiedCalls.Calls is [{HasResponse:false},{HasResponse:false}] &&
+            tiedCalls.Calls[0].Response!=tiedCalls.Calls[1].Response && tiedCalls.Total.Total==240 &&
+            index.Read(tiedStream,tiedCalls,ledger.Offset)?.Counts[1]==3,
+            "同一毫秒内两条无响应 ID 的记录按原始行号区分，分类对齐到第二步");
+        ledger=new(before.Info);
+        index=new(before.Info);
+        string history=Line(0,"session_meta",new{id="s",subagent_history_start_ordinal=3})+"\n"+
+            Item("hello")+Line(0,"token_usage_record",new{response_id="copy",usage=Tokens()})+"\n";
+        string fresh=Item("hello world")+Mark("copy")+Item("hello")+Mark("copy");
+        using var inheritedStream=new MemoryStream(System.Text.Encoding.UTF8.GetBytes(history+fresh));
+        ledger.Read(inheritedStream);
+        Require(ledger.Freeze().Calls.Length==1 &&
+            index.Read(inheritedStream,ledger.Freeze(),ledger.Offset)?.Counts[1]==3,
+            "继承的正文保留在上下文，继承记录中的同名响应和后续重放均不能截错分类边界");
+
+        at=DateTimeOffset.Now.AddSeconds(-12);
+        ledger=new(before.Info);
+        Start(0,"a");Add(1,"a","early",100,120);
+        Start(3,"b");Add(4,"b","running",200,340);Add(5,"a","delayed",70,430);
+        var busy=ledger.Freeze();
+        var active=new CallIndex(busy,null).Steps.Where(x=>x.Running).ToArray();
+        Require(active is [{Call.Response:"running"}] && busy.Pace>0,
+            "上轮未收到完成事件时，迟到的步骤仍不能标成正在进行");
+        Event(2,new{type="token_count",turn_id="a",info=new{model_context_window=500}});
+        Event(6,new{type="item_completed",turn_id="a",item=new{type="CommandExecution"},started_at_ms=1,completed_at_ms=500});
+        Event(0,new{type="task_started",turn_id="a",model_context_window=400});
+        Require(ledger.Freeze().ActiveTurn=="b","旧轮的开始事件不能重开已被替代的轮次");
+        Require(ledger.Freeze() is {Window:1000,Tools:0},"上轮事件不覆盖本轮上下文窗口和工具耗时");
+        ledger.Consume(Line(7,"token_usage_record",new{thread_id="s",turn_id="b",response_id="unknown",
+            model,usage=new{input_tokens=110,cached_input_tokens=90}}));
+        var missing=ledger.Freeze();
+        Require(missing.Pace<0 && missing.Context<0 && missing.Latest?.Response=="unknown",
+            "本轮输出不全时暂停估速，未知总量不生成上下文百分比");
+        End(8,"b");
+        Require(ledger.Freeze().Turns is [{Count:2,Output:null,Speed:<0}],
+            "缺少一步输出时整轮速度保持未知");
+        Start(9,"c");End(10,"c");
+        var noData=ledger.Freeze();
+        Add(11,"c","after-end",90,540);
+        Require(noData.Turns[^1] is {Count:0,Output:null,Speed:<0} &&
+            ledger.Freeze().Turns[^1] is {Count:1,Output:20,Speed:10},
+            "空轮等待补写，第一条迟到的输出可恢复整轮速度");
+        ledger.Consume(Line(12,"compacted",new{}));
+        Start(13,"d");
+        ledger.Consume(Line(14,"token_usage_record",new{thread_id="s",turn_id="d",response_id="zero",
+            model,usage=new{input_tokens=0,cached_input_tokens=0,output_tokens=0,total_tokens=0}}));
+        Add(15,"d","more",20,580);
+        Require(ledger.Freeze().Compacts is [{Before:110,After:0}],"实测零用量是有效的压缩后读数，不能再被覆盖");
+
+        ledger=new(before.Info);
+        ledger.Consume(Line(0,"turn_context",new{turn_id="no-start",model,effort="high"}));
+        Event(1,new{type="token_count",turn_id="no-start",info=new{model_context_window=600,
+            last_token_usage=Tokens(),total_token_usage=Tokens()}});
+        Require(ledger.Freeze() is {Window:600,Context:20,Latest.Profile:{Model:model,Effort:"high"}},
+            "缺少开轮事件时，明确标注轮次的计数仍能取得窗口、模型和档位");
+        ledger=new(before.Info);
+        Event(0,new{type="token_count",turn_id="only",info=new{model_context_window=600,
+            last_token_usage=Tokens(),total_token_usage=Tokens()}});
+        Require(ledger.Freeze() is {Window:600,Context:20},"首条计数可以独立提供窗口");
+        ledger=new(before.Info);
+        Start(0,"a");Add(6,"a","old",100,120);Start(2,"b");Add(3,"b","new",200,340);
+        Event(4,new{type="item_completed",turn_id="b",item=new{type="CommandExecution"},started_at_ms=100,completed_at_ms=500});
+        Start(5,"b");
+        Require(ledger.Freeze() is {Latest.Response:"new",Tools:400} && ledger.Freeze().Started==at.AddSeconds(2).LocalDateTime,
+            "按开轮顺序取最新用量，重复开轮不能重置工具耗时和起点");
     }
 
     static void StartupRegression(Frame sample)
@@ -1100,7 +1420,9 @@ static class Check
                 .Any(g=>g.Select(x=>x.Speed).Distinct().Count()>1),"独立演示包含子代理和单步计时");
         StartupRegression(sample);
         UsageRegression();
+        RollupRegression();
         EffortRegression();
+        LedgerRegression();
         TimingRegression();
         OverviewRegression();
         CallsRegression();
@@ -1265,6 +1587,18 @@ static class Check
         var now = DateTime.Now; var q = Quota.Next(null, 95, 1000, 300, now);
         Require(Quota.Next(q, 80, 1000, 300, now.AddMinutes(1)).Initial == 95 && Quota.Next(q, 80, 2000, 300, now.AddMinutes(1)).Initial == 80, "额度周期切换");
     }
+    // 仅最后一个旧式步骤可以补齐响应。普通步骤的换序、改量或消失仍须报告。
+    static bool StablePrefix(Call[] before,Call[] after)
+    {
+        if(after.Length<before.Length)return false;
+        for(int i=0;i<before.Length;i++){
+            var a=before[i];var b=after[i];
+            if(a==b)continue;
+            if(i!=before.Length-1 || a.HasResponse || !a.Response.StartsWith("legacy-",StringComparison.Ordinal) ||
+                a.Turn=="" || a.Turn!=b.Turn || a.U!=b.U)return false;
+        }
+        return true;
+    }
     public static Frame Run(string path)
     {
         Regression();
@@ -1285,10 +1619,9 @@ static class Check
                 .Count(g=>g.Where(x=>x.Speed!=null).Select(x=>x.Speed).Distinct().Skip(1).Any())};
         var next=engine.View.All.ToDictionary(x=>x.Info.Id);
         int appended=engine.View.All.Sum(x=>x.Calls.Length)-second;
-        // 自检期间可能有新调用落盘。原序列必须是新序列的前缀，追加记录不能重复。
         bool stable=frame.All.All(before=>next.TryGetValue(before.Info.Id,out var after) &&
-            after.Calls.Take(before.Calls.Length).SequenceEqual(before.Calls)) &&
-            next.Values.All(x=>x.Calls.DistinctBy(c=>c.Response).Count()==x.Calls.Length);
+            StablePrefix(before.Calls,after.Calls)) &&
+            next.Values.All(x=>x.Calls.DistinctBy(c=>(c.HasResponse,c.Response)).Count()==x.Calls.Length);
         var r = new Route();
         r.Take("2026-01-01T10:00:00.000Z IAB_LIFECYCLE received browser sidebar owner sync ownerRoutePath=/local/11111111-1111-1111-1111-111111111111 windowId=1");
         bool match = r.Current.Length == 36;

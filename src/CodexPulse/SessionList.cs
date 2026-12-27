@@ -257,8 +257,9 @@ sealed class SessionList : ListPage
             if(children>0)role.Text+=$"  ·  {children} 个子代理";
             role.ToolTip=role.Text;
             role.Foreground=B(agent?Purple:Muted);
-            amount.Text=K(s.Total.Total);
-            amount.ToolTip=$"{s.Total.Total:N0} tokens";
+            amount.Text=Recorded(s.Total.Total,s.Total.MissingTotals);
+            amount.ToolTip=s.Total.MissingTotals==0?$"{s.Total.Total:N0} tokens":
+                $"有 {s.Total.MissingTotals:N0} 步未记录总量，仅合计已知用量。";
             var profile=s.Started!=null?s.ActiveProfile:s.Latest?.Profile;
             model.Text=profile is {} p?ModelName(p.Model):"—";
             effort.Text=profile is {} entry?$" ({Level(entry.Effort)})":"";

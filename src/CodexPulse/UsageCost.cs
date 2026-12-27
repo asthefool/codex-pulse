@@ -26,7 +26,7 @@ readonly record struct UsageCost(decimal Usd, int Priced, int Missing)
     public static UsageCost ForCall(Call call)
     {
         var u=call.U;
-        if(!u.HasPricingData || !u.CacheKnown || !Prices.TryGetValue(call.Model,out var r) || u.Output<0)
+        if(!u.HasOutput || !u.CacheKnown || !Prices.TryGetValue(call.Model,out var r) || u.Output<0)
             return new(0,0,1);
         // 这些模型超过阈值后整次请求按长上下文计价，阈值包含缓存。
         bool extended=u.Input>272_000;
@@ -37,17 +37,12 @@ readonly record struct UsageCost(decimal Usd, int Priced, int Missing)
 
     public static UsageCost Sum(IEnumerable<Call> calls)
     {
-        decimal amount = 0;
-        int priced = 0, missing = 0;
-        foreach (var call in calls)
-        {
-            var cost=ForCall(call);
-            amount+=cost.Usd;
-            priced+=cost.Priced;
-            missing+=cost.Missing;
-        }
-        return new(amount, priced, missing);
+        UsageCost total=default;
+        foreach(var call in calls)total+=ForCall(call);
+        return total;
     }
+    public static UsageCost operator +(UsageCost a,UsageCost b)=>
+        new(a.Usd+b.Usd,a.Priced+b.Priced,a.Missing+b.Missing);
 
     public string CallDollars=>Priced==0?"未定价":Usd switch{
         >0 and <.001m=>"<$0.001",

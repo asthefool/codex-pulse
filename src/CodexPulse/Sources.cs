@@ -244,19 +244,20 @@ class Engine
         var selection=scope;
         bool history = full || selection.History;
         string? pinned = selection.Pinned;
-        var family=selection.Agents || full?CallIndex.Family(catalog,pinned??id):null;
+        var (family,ancestors)=selection.Agents || full?CallIndex.Family(catalog,pinned??id):default;
         int failed = 0, missing = 0;
         List<Ledger>? initial=null;
         foreach (var meta in catalog.OrderByDescending(x => x.Id == id))
         {
             try
             {
-                if (!history && meta.Id != id && meta.Id != pinned && family?.Contains(meta.Id)!=true) continue;
+                if (!history && meta.Id != id && meta.Id != pinned &&
+                    family?.Contains(meta.Id)!=true && ancestors?.Contains(meta.Id)!=true)continue;
                 var file = new FileInfo(meta.File);
                 if (!file.Exists) { missing++; if (views.Remove(meta.Id)) changed = true; ledgers.Remove(meta.Id); continue; }
                 if (!ledgers.TryGetValue(meta.Id, out var l) || l.Offset > file.Length || l.Info.File != meta.File)
                 {
-                    // 调用明细只追踪选中任务的子树，统计和会话列表才加载全部历史。
+                    // 明细只追踪选中子树及其去重所需的祖先，统计和会话列表才加载全部历史。
                     l = new(meta);
                     if(index?.Info.Id==meta.Id)index=null;
                     changed |= views.Remove(meta.Id);
@@ -300,7 +301,7 @@ class Engine
                 index=new ContextIndex(current.Info);
             if(index.Offset!=source.Offset || (current.Breakdown==null && index.Result!=null)){
                 try{
-                    var parts=index.Read(current);
+                    var parts=index.Read(current,source.Offset);
                     if(current.Breakdown!=parts){views[selected]=current with{Breakdown=parts};changed=true;}
                 }catch(Exception ex) when(ex is IOException or UnauthorizedAccessException){index=null;}
             }

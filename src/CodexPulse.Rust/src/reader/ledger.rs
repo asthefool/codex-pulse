@@ -30,6 +30,7 @@ pub(super) struct Ledger {
     indexed: bool,
     cursor: Cursor,
     active_turn: Option<String>,
+    window_at: Option<i64>,
     active_profile: Profile,
     context: ContextReading,
     profiles: HashMap<String, Profile>,
@@ -97,6 +98,7 @@ impl Ledger {
             indexed,
             cursor: Cursor::default(),
             active_turn: None,
+            window_at: None,
             active_profile: Profile::default(),
             context: ContextReading::default(),
             profiles: HashMap::new(),
@@ -289,9 +291,7 @@ impl Ledger {
                 }
                 false
             }
-            "token_usage_record" if self.owns(p) => {
-                self.modern_record(p, ms, string(&record, "timestamp"))
-            }
+            "token_usage_record" if self.owns(p) => self.modern_record(p, ms),
             "event_msg" if self.owns(p) => self.event(p, ms),
             _ => false,
         }
@@ -332,12 +332,12 @@ impl Ledger {
         owner.is_empty() || owner == self.session.id
     }
 
-    fn modern_record(&mut self, p: &Value, ms: i64, stamp: &str) -> bool {
+    fn modern_record(&mut self, p: &Value, ms: i64) -> bool {
         let first_modern = !self.modern;
         self.modern = true;
         let response = string(p, "response_id");
-        let key = if response.is_empty() { stamp } else { response };
-        if !self.responses.insert(key.to_owned()) {
+        // 同一毫秒可以写入多步。缺 ID 时保留各行，不能把时间戳当响应 ID。
+        if !response.is_empty() && !self.responses.insert(response.to_owned()) {
             return false;
         }
         let turn = string(p, "turn_id");
@@ -366,8 +366,11 @@ impl Ledger {
         if first_modern
             && self.legacy_total > 0
             && number(&p["thread_token_usage"], "total_tokens") == Some(self.legacy_total)
+            && row.input.is_some()
+            && row.output.is_some()
             && self.rows.last().is_some_and(|old| {
                 self.rounds.get(turn) == Some(&old.round)
+                    && old.tokens() == row.tokens()
                     && old.input == row.input
                     && old.cached == row.cached
                     && old.output == row.output
@@ -390,12 +393,19 @@ impl Ledger {
 
     fn event(&mut self, p: &Value, ms: i64) -> bool {
         let turn = string(p, "turn_id");
+        let current = turn.is_empty()
+            || self.active_turn.as_deref() == Some(turn)
+            || self.active_turn.is_none()
+                && self.context.orders.get(turn).copied() == self.context.latest_turn;
         let changed = match string(p, "type") {
             "task_started" => {
+                let order = self.context.observe(turn, ms, self.cursor.ordinal);
+                if order < self.context.latest_turn {
+                    return self.mark_updated(ms);
+                }
                 self.active_turn = Some(turn.to_owned());
                 self.active_profile = self.profiles.get(turn).cloned().unwrap_or_default();
-                self.context.observe(turn, ms, self.cursor.ordinal);
-                self.update_window(p)
+                self.update_window(p, ms)
             }
             "task_complete" if self.active_turn.as_deref() == Some(turn) => {
                 self.active_turn = None;
@@ -412,10 +422,12 @@ impl Ledger {
             }
             "token_count" => {
                 let info = &p["info"];
-                let window = self.update_window(info);
-                self.legacy_record(info, ms) || window
+                let window = current && self.update_window(info, ms);
+                self.legacy_record(info, ms, turn) || window
             }
-            "item_completed" if string(&p["item"], "type") == "AgentMessage" => self.decode(p),
+            "item_completed" if current && string(&p["item"], "type") == "AgentMessage" => {
+                self.decode(p)
+            }
             _ => false,
         };
         self.mark_updated(ms) || changed
@@ -428,11 +440,12 @@ impl Ledger {
         }
     }
 
-    fn update_window(&mut self, p: &Value) -> bool {
+    fn update_window(&mut self, p: &Value, ms: i64) -> bool {
         let value = &p["model_context_window"];
-        if !value.is_i64() && !value.is_u64() {
+        if !value.is_u64() || self.window_at.is_some_and(|at| at > ms) {
             return false;
         }
+        self.window_at = Some(ms);
         let window = value.as_u64().filter(|window| *window > 0);
         let changed = self.session.context_window != window;
         self.session.context_window = window;
@@ -455,7 +468,7 @@ impl Ledger {
         false
     }
 
-    fn legacy_record(&mut self, info: &Value, ms: i64) -> bool {
+    fn legacy_record(&mut self, info: &Value, ms: i64, turn: &str) -> bool {
         let total = context_tokens(&info["total_token_usage"]).unwrap_or(0);
         let usage = &info["last_token_usage"];
         if self.modern || total <= self.legacy_total || !usage.is_object() {
@@ -463,9 +476,20 @@ impl Ledger {
         }
         self.legacy_total = total;
         let mut row = row_usage(usage, ms, &self.session.id);
-        row.model.clone_from(&self.active_profile.model);
-        row.effort.clone_from(&self.active_profile.effort);
-        let turn = self.active_turn.clone().unwrap_or_default();
+        let turn = if turn.is_empty() {
+            self.active_turn.clone().unwrap_or_default()
+        } else {
+            turn.to_owned()
+        };
+        let profile = if turn.is_empty() || self.active_turn.as_ref() == Some(&turn) {
+            Some(&self.active_profile)
+        } else {
+            self.profiles.get(&turn)
+        };
+        if let Some(profile) = profile {
+            row.model.clone_from(&profile.model);
+            row.effort.clone_from(&profile.effort);
+        }
         self.update_context(&turn, ms, usage);
         self.append(&turn, row, None);
         true
@@ -563,6 +587,7 @@ fn row_usage(usage: &Value, ms: i64, session: &str) -> Row {
         timestamp_ms: ms,
         input,
         output,
+        recorded_total: number(usage, "total_tokens"),
         cached: number(usage, "cached_input_tokens")
             .filter(|cached| input.is_some_and(|input| *cached <= input)),
         reasoning: number(usage, "reasoning_output_tokens")

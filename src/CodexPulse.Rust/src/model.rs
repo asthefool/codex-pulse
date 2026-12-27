@@ -29,6 +29,7 @@ pub struct Row {
     pub input: Option<u64>,
     pub cached: Option<u64>,
     pub output: Option<u64>,
+    pub recorded_total: Option<u64>,
     pub reasoning: Option<u64>,
     pub duration_ms: Option<u64>,
     pub first_ms: Option<u64>,
@@ -150,6 +151,8 @@ pub struct DerivedCache {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Totals {
     pub count: usize,
+    tokens: u64,
+    tokens_known: usize,
     pub input: u64,
     pub cached: u64,
     pub output: u64,
@@ -205,6 +208,11 @@ impl Hit {
 }
 
 impl Row {
+    pub fn tokens(&self) -> Option<u64> {
+        self.recorded_total
+            .or_else(|| self.input?.checked_add(self.output?))
+    }
+
     pub fn key(&self) -> RowKey {
         RowKey {
             session_id: self.session_id.clone(),
@@ -273,6 +281,10 @@ impl Row {
 impl Totals {
     pub fn add(&mut self, row: &Row) {
         self.count += 1;
+        if let Some(sum) = row.tokens().and_then(|n| self.tokens.checked_add(n)) {
+            self.tokens = sum;
+            self.tokens_known += 1;
+        }
         if let Some(input) = row.input {
             self.input = self.input.saturating_add(input);
             self.input_known += 1;
@@ -320,6 +332,10 @@ impl Totals {
 
     pub fn cost(&self) -> Option<f64> {
         (self.priced > 0).then_some(self.usd)
+    }
+
+    pub fn tokens(&self) -> Option<u64> {
+        (self.count > 0 && self.tokens_known == self.count).then_some(self.tokens)
     }
 
     pub fn missing(&self) -> usize {
@@ -655,6 +671,7 @@ impl Snapshot {
                     input: Some(input),
                     cached: Some(cached),
                     output: Some(body + reasoning),
+                    recorded_total: None,
                     reasoning: Some(reasoning),
                     duration_ms: Some(elapsed),
                     first_ms: Some(first),
@@ -978,6 +995,8 @@ mod tests {
         assert_eq!(total.cost(), Some(131.9022758));
         let history = Totals::from_rows(&data.rows);
         assert_eq!(history.input + history.output, 358_937_303);
+        assert_eq!(history.tokens(), Some(358_937_303));
+        assert_eq!(total.tokens(), Some(75_753_403 + 839_380));
         assert_eq!(history.cost(), Some(708.8333585));
         ui.apply(Action::Page(i32::MAX), &data);
         assert_eq!(ui.page, 43);

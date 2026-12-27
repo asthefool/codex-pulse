@@ -10,10 +10,15 @@ sealed class UsageReport
     internal readonly UsageCost Cost;
     internal readonly UsageBucket[] Buckets;
     internal readonly long[][] Hours;
+    internal readonly int[][] MissingByHour;
     internal readonly long Peak;
     internal readonly Performance[] Models;
     internal readonly record struct Performance(ModelProfile Profile,int Count,double Speed,long Median);
-    internal readonly record struct Rank(string Name,long Tokens,int Calls,UsageCost Cost);
+    internal readonly record struct Rank(string Name,long Tokens,int Calls,UsageCost Cost,int MissingTotals)
+    {
+        public Rank Add(Usage u,UsageCost cost)=>new(Name,Tokens+u.Total,Calls+1,Cost+cost,MissingTotals+u.MissingTotals);
+        public Rank Merge(Rank other)=>new(Name,Tokens+other.Tokens,Calls+other.Calls,Cost+other.Cost,MissingTotals+other.MissingTotals);
+    }
     internal readonly Rank[][] Ranks;
     readonly Frame source;
     readonly DateTime at;
@@ -42,48 +47,61 @@ sealed class UsageReport
         Days=days;
         Since=now.Date.AddDays(1-days);
         Hours=new long[days][];
-        for(int i=0;i<days;i++)Hours[i]=new long[24];
+        MissingByHour=new int[days][];
+        for(int i=0;i<days;i++){Hours[i]=new long[24];MissingByHour[i]=new int[24];}
+        var buckets=Enumerable.Range(0,days==1?now.Hour+1:days)
+            .Select(i=>new UsageBucket.Builder(days==1?Since.AddHours(i):Since.AddDays(i))).ToArray();
         Peak=1;
-        var seen=new HashSet<string>(StringComparer.Ordinal);
-        var calls=new List<Call>();
+        var inherited=new InheritedCalls(frame.All.Select(s=>(s.Info,s.Calls)));
+        var usage=new Usage.Accumulator();
         var samples=new Dictionary<ModelProfile,List<Turn>>();
         var profiles=new Dictionary<ModelProfile,Rank>();
         var models=new Dictionary<string,Rank>();
         var projects=new Dictionary<string,Rank>();
-        var sessions=new Dictionary<string,Rank>();
-        static Rank Add(Rank old,string name,long tokens,UsageCost price)=>
-            new(old.Name??name,old.Tokens+tokens,old.Calls+1,
-                new(old.Cost.Usd+price.Usd,old.Cost.Priced+price.Priced,old.Cost.Missing+price.Missing));
+        var sessions=new List<Rank>();
         foreach(var s in frame.All){
             var info=s.Info;
+            var session=new Rank(info.Name,0,0,default,0);
             // 轮均速度仍按整轮计算。跨日轮次必须核对其全部步骤的模型，不能只看今天的部分。
             Dictionary<string,ModelProfile?>? turns=null;
             foreach(var t in s.Turns){
                 if(t.At>now){if(t.At<next)next=t.At;continue;}
-                if(t.At>=Since && t.Duration>0)(turns??=[]).TryAdd(t.Id,null);
+                if(t.At>=Since && t.Duration>0 && t.Id!="")(turns??=[]).TryAdd(t.Id,null);
             }
             foreach(var c in s.Calls){
+                // 核对时查看祖先的完整历史，避免今天重放的旧记录再次入账。
+                bool included=c.At>=Since && c.At<=now;
+                if(c.At>now && c.At<next)next=c.At;
+                if(!included && turns==null)continue;
+                if(inherited.Contains(info,c)){
+                    turns?.Remove(c.Turn);
+                    continue;
+                }
                 var profile=c.Profile;
                 if(turns!=null && turns.TryGetValue(c.Turn,out var previous)){
-                    if(previous==null)turns[c.Turn]=profile;
-                    else if(previous!=profile)turns.Remove(c.Turn);
+                    if(c.At>now || previous!=null && previous!=profile)turns.Remove(c.Turn);
+                    else if(previous==null)turns[c.Turn]=profile;
                 }
-                if(c.At>now){if(c.At<next)next=c.At;continue;}
-                if(c.At<Since)continue;
-                string id=c.Response.StartsWith("legacy-",StringComparison.Ordinal)?c.At.Ticks.ToString()+c.Response:c.Response;
-                if(!seen.Add(id))continue;
-                calls.Add(c);
-                long tokens=c.U.Total;
-                var total=Hours[(c.At.Date-Since).Days][c.At.Hour]+=tokens;
+                if(!included)continue;
+                // 每个响应只计价一次，同时更新当前时段、热力图、档位和会话。
+                int day=(c.At.Date-Since).Days,hour=c.At.Hour;
+                var total=Hours[day][hour]+=c.U.Total;
+                MissingByHour[day][hour]+=c.U.MissingTotals;
                 Peak=Math.Max(Peak,total);
                 var price=UsageCost.ForCall(c);
-                Cost=new(Cost.Usd+price.Usd,Cost.Priced+price.Priced,Cost.Missing+price.Missing);
-                profiles.TryGetValue(profile,out var rank);
-                profiles[profile]=Add(rank,rank.Name??UI.ProfileName(profile),tokens,price);
-                models.TryGetValue(profile.Model,out rank);
-                models[profile.Model]=Add(rank,rank.Name??UI.ModelName(profile.Model),tokens,price);
-                projects[info.Project]=Add(projects.GetValueOrDefault(info.Project),info.Project,tokens,price);
-                sessions[info.Id]=Add(sessions.GetValueOrDefault(info.Id),info.Name,tokens,price);
+                buckets[days==1?hour:day].Add(profile,c.U,price);
+                usage.Add(c.U);
+                session=session.Add(c.U,price);
+                ref var rank=ref CollectionsMarshal.GetValueRefOrAddDefault(profiles,profile,out bool exists);
+                if(!exists)rank=new(UI.ProfileName(profile),0,0,default,0);
+                rank=rank.Add(c.U,price);
+            }
+            if(session.Calls>0){
+                Count+=session.Calls;
+                Cost+=session.Cost;
+                sessions.Add(session);
+                if(!projects.TryGetValue(info.Project,out var project))project=new(info.Project,0,0,default,0);
+                projects[info.Project]=project.Merge(session);
             }
             if(turns==null)continue;
             foreach(var t in s.Turns){
@@ -92,14 +110,17 @@ sealed class UsageReport
                 list.Add(t);
             }
         }
-        Count=calls.Count;
-        Tokens=Usage.Sum(calls.Select(c=>c.U));
-        Buckets=UsageBucket.Build(calls,Since,days,now);
-        Ranks=[models.Values.ToArray(),profiles.Values.ToArray(),projects.Values.ToArray(),sessions.Values.ToArray()];
+        foreach(var (profile,rank) in profiles){
+            if(!models.TryGetValue(profile.Model,out var model))model=new(UI.ModelName(profile.Model),0,0,default,0);
+            models[profile.Model]=model.Merge(rank);
+        }
+        Tokens=usage.Value;
+        Buckets=Array.ConvertAll(buckets,b=>b.Finish());
+        Ranks=[models.Values.ToArray(),profiles.Values.ToArray(),projects.Values.ToArray(),sessions.ToArray()];
         Models=samples.OrderByDescending(g=>g.Value.Count).Select(g=>{
             var times=g.Value.Where(t=>t.Ttft>=0).Select(t=>t.Ttft).Order().ToArray();
             long median=times.Length==0?-1:(times[times.Length/2]+times[(times.Length-1)/2])/2;
-            return new Performance(g.Key,g.Value.Count,1000d*g.Value.Sum(t=>t.Output)/g.Value.Sum(t=>t.Duration),median);
+            return new Performance(g.Key,g.Value.Count,Turn.AverageSpeed(g.Value),median);
         }).ToArray();
     }
 }

@@ -10,14 +10,14 @@ readonly record struct StepTiming(long Duration,long? First)
 
 sealed record RequestSample(string Session,string Conversation,string Model,long Input,long Output,long Duration,long? First)
 {
+    public string Owner=>Conversation.Length>0?Conversation:Session;
     public StepTiming? For(string source,Call call)
     {
         // 响应 ID 已精确匹配。会话、模型及用量用于剔除继承历史、重放和错误关联。
-        string owner=Conversation.Length>0?Conversation:Session;
-        if(owner.Length>0 && owner!=source)return null;
+        if(Owner.Length>0 && Owner!=source)return null;
         if(Model.Length>0 && call.Profile.Model.Length>0 &&
             !Model.Equals(call.Profile.Model,StringComparison.OrdinalIgnoreCase))return null;
-        if(Input!=call.U.Input || Output!=call.U.Output || Duration<=0)return null;
+        if(!call.CanMatchTiming || Input!=call.U.Input || Output!=call.U.Output || Duration<=0)return null;
         return new(Duration,First>=0 && First<=Duration?First:null);
     }
 }
@@ -42,13 +42,13 @@ sealed class RequestTimings
         try{current=(File.GetLastWriteTimeUtc(path).Ticks,File.GetLastWriteTimeUtc(path+"-wal").Ticks);}
         catch(Exception e) when(e is IOException or UnauthorizedAccessException){return samples;}
         if(now<refresh && stamp==current && previous.SequenceEqual(calls))return samples;
-        var ids=calls.SelectMany(a=>a).Select(c=>c.Response)
-            .Where(id=>id.Length is >0 and <=256 && !id.StartsWith("legacy-",StringComparison.Ordinal) && !id.Contains('\0'))
+        var ids=calls.SelectMany(a=>a).Where(c=>c.CanMatchTiming).Select(c=>c.Response)
+            .Where(id=>id.Length is >0 and <=256 && !id.Contains('\0'))
             .Distinct(StringComparer.Ordinal).ToArray();
         Dictionary<string,RequestSample>? next=ids.Length>0 && File.Exists(path)?Catalog.ReadTimings(path,ids):[];
         // 被占用时保留同一批已核对的读数，稍后再试。不让可选数据源阻断主会话。
         // 写入中的文件在 Windows 上不一定立即改变修改时间，新步骤缺计时时短暂加快复查。
-        bool waiting=next==null || calls.Any(a=>a.LastOrDefault() is {} c && c.At>DateTime.Now.AddSeconds(-15) &&
+        bool waiting=next==null || calls.Any(a=>a.LastOrDefault() is {CanMatchTiming:true} c && c.At>DateTime.Now.AddSeconds(-15) &&
             next.GetValueOrDefault(c.Response)?.First==null);
         refresh=now+(waiting?2000:15000);
         stamp=current;previous=calls;

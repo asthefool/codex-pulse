@@ -11,6 +11,8 @@ sealed partial class HoverSheet : Grid
     readonly Dictionary<string,RollingValue> counters=[];
     readonly SpeedTrace plot;
     readonly Dictionary<string,Border> bars=[];
+    Turn[]? averaged;
+    double average;
     readonly bool dark=Dark;
     readonly PanelLayout layout;
     readonly Border dot=new(){Width=6,Height=6,CornerRadius=new(3),VerticalAlignment=VerticalAlignment.Center};
@@ -167,7 +169,7 @@ sealed partial class HoverSheet : Grid
             Set("sample",live!=null?$"{live.Tokens:N0} tokens  ·  {live.Seconds:0.0} s":last!=null?$"{last.Tokens:N0} tokens  ·  {last.Duration/1000d:0.00} s":wide?"":"—");
             if(wide)UpdateTrace(s,live,speed);
             else{
-                var data=(live?.History??s.Messages.Select(x=>x.Speed)).Where(x=>x>=0 && double.IsFinite(x)).TakeLast(32).ToArray();
+                var data=live==null?Recent(s.Messages,32,x=>x.Speed):Recent(live.History,32,x=>x);
                 Set("range",live!=null?"实时趋势":data.Length==0?"等待正文":"最近 "+data.Length+" 段");
                 Set("peak",data.Length>0?$"峰值 {data.Max():0.#}":"");
                 plot.Update(data,(SolidColorBrush)fields["speed"].Foreground,live!=null);
@@ -185,14 +187,20 @@ sealed partial class HoverSheet : Grid
             Set("本轮均速",s.Busy?"本轮均速":"上轮均速");
             Mean("turn",pace,s.Pace);
         }
-        if(fields.TryGetValue("avg",out var avg))Mean("avg",avg,Avg(s));
+        if(fields.TryGetValue("avg",out var avg)){
+            if(averaged!=s.Turns){
+                averaged=s.Turns;
+                average=Turn.AverageSpeed(averaged);
+            }
+            Mean("avg",avg,average);
+        }
         if(fields.TryGetValue("percent",out var percent)){
             StatusStrip.Tint(percent,StatusStrip.Stage("上下文",s.Context));
             Set("percent",StatusStrip.Percent(s.Context));
-            Set("window",s.Latest==null || s.Window<=0?"—":K(s.Latest.U.Total)+" / "+K(s.Window));
+            Set("window",s.Context<0?"—":K(s.Latest!.U.Total)+" / "+K(s.Window));
             if(!wide){
                 bars["context"].Background=percent.Foreground;
-                Set("input",s.Latest==null?"—":K(s.Latest.U.Input));
+                Set("input",Tokens(s.Latest?.U.KnownInput));
                 Set("hit",P(s.Latest?.U.Hit));
                 Fill("context",s.Context);
             }

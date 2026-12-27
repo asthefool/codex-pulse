@@ -13,10 +13,9 @@ sealed partial class CallTable
         HorizontalAlignment=left?HorizontalAlignment.Left:HorizontalAlignment.Right,
         Margin=left?new(0,0,4,0):new(5,0,0,0)
     };
-    static string Tokens(long? n)=>n is long v?K(v):"—";
-    static string Exact(long? n)=>n?.ToString("N0")??"—";
-    static string Details(CallTotals a)=>$"输入 {a.Input:N0}  ·  缓存 {Exact(a.HasCache?a.Cached:null)}\n"+
-        $"输出 {a.Output:N0}  ·  思考 {Exact(a.Thought)}  ·  正文 {Exact(a.Body)}\n"+
+    static string Details(CallTotals a)=>$"输入 {Exact(a.Input)}  ·  缓存 {Exact(a.Cached)}\n"+
+        $"输出 {Exact(a.Output)}  ·  思考 {Exact(a.Thought)}  ·  正文 {Exact(a.Body)}\n"+
+        (a.Usage.MissingTotals>0?$"{a.Usage.MissingTotals:N0} 步未记录总量，仅合计已知用量。\n":"")+
         $"预估 {a.Cost.CallDollars}  {a.Cost.Yuan}  ·  {a.Cost.Missing:N0} 步未定价";
 
     static Grid TurnColumns(ColumnMap columns,UIElement? id=null,UIElement? model=null,NumberCell[]? values=null)
@@ -61,7 +60,7 @@ sealed partial class CallTable
             else multiple.Text=$"{profiles.Length} 种模型 / 档位";
             values[0].Text=a.Count.ToString();
             values[1].Text=step.Running?"进行中":Sec(step.Turn?.Duration);
-            values[2].Text=K(a.Input);
+            values[2].Text=Tokens(a.Input);
             values[3].Text=Tokens(a.Thought);
             values[4].Text=Tokens(a.Body);
             values[5].Text=P(a.Hit);
@@ -443,14 +442,14 @@ sealed partial class CallTable
         int agents=matches.Select(x=>x.Source.Id).Distinct().Count();
         var stats=Cells((-1.16,Metric("预估费用",total.Dollars,cost.Priced==0?"暂无可用费率":cost.Yuan,Accent)),
             (-1,Metric("调用次数",total.Count.ToString("N0"),$"{turns} 轮 · {agents} 个来源",Ink)),
-            (-1,Metric("总 Token",K(total.Tokens),"输出 "+K(total.Output),Ink)),
-            (-.95,Metric("缓存命中率",P(total.Hit),"命中 "+Tokens(total.HasCache?total.Cached:null),
+            (-1,Metric("总 Token",Recorded(total.Tokens,total.Usage.MissingTotals),"输出 "+Tokens(total.Output),Ink)),
+            (-.95,Metric("缓存命中率",P(total.Hit),"命中 "+Tokens(total.Cached),
                 ShadeColor(CacheShade(total.Hit)))));
         stats.ToolTip=Details(total);
         sum.Children.Add(stats);
         if(cost.Missing>0){
             sum.Children.Add(Gap(5));
-            sum.Children.Add(T($"* {cost.Missing:N0} 步未定价，已计入用量，费用和占比仅统计已定价步骤。",11,Amber));
+            sum.Children.Add(T($"* {cost.Missing:N0} 步未定价，费用和占比仅统计已定价步骤。",11,Amber));
         }
         sum.Children.Add(Rule());
         sum.Children.Add(Pair(H("费用构成"),T($"{parts.Length:N0} 组模型与档位",LabelSize,Muted)));
@@ -491,7 +490,7 @@ sealed partial class CallTable
         if(a==null)summaryColumns.Attach(line,new[]{"调用","输入","思考","正文","费用","占比"}
             .Select(label=>Fit(ColumnTitle(label))).ToArray());
         else summaryColumns.Attach(line,
-            Fit(T(a.Count.ToString("N0"),CellSize)),Fit(T(K(a.Input),CellSize)),
+            Fit(T(a.Count.ToString("N0"),CellSize)),Fit(T(Tokens(a.Input),CellSize)),
             Fit(T(Tokens(a.Thought),CellSize)),Fit(T(Tokens(a.Body),CellSize)),
             Fit(T(a.Dollars,CellSize,Ink,true)),Fit(T(P(share*100),CellSize,Muted)));
         line.Height=a==null?30:34;

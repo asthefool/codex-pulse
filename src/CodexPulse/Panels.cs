@@ -519,42 +519,45 @@ class Panels(Preferences preferences, Action refresh, Action exit)
         var usage=report.Tokens;
         long input=usage.Input,cached=usage.Cached,output=usage.Output,total=usage.Total;
         var distribution=new Grid{Height=5.5};
-        FrameworkElement Slice(string label,long count,string shade){
-            if(count>0){
-                distribution.ColumnDefinitions.Add(new(){Width=new(count,GridUnitType.Star)});
+        bool split=usage.HasInput && usage.HasOutput && usage.MissingTotals==0 && input+output==total;
+        FrameworkElement Slice(string label,long? count,string shade){
+            if(count==null)return Stack(Row(UsageTrend.Dot(shade),Gap(5),T(label,12,Muted)),Gap(3),T("—",17,Muted));
+            if(split && count>0){
+                distribution.ColumnDefinitions.Add(new(){Width=new(count.Value,GridUnitType.Star)});
                 var bar=new Border{Tag=label,CornerRadius=new(2),Background=B(shade),ToolTip=$"{label}  {count:N0}"};
                 Grid.SetColumn(bar,distribution.Children.Count);distribution.Children.Add(bar);
             }
-            var ratio=T(P(input+output>0?100d*count/(input+output):-1),11,Muted);
+            var ratio=T(P(split && total>0?100d*count/total:-1),11,Muted);
             ratio.VerticalAlignment=VerticalAlignment.Bottom;ratio.Margin=new(0,0,0,2);
             return Stack(Row(UsageTrend.Dot(shade),Gap(5),T(label,12,Muted)),Gap(3),
-                Row(Statistic(label,K(count),18,Ink),Gap(5),ratio));
+                Row(Statistic(label,Tokens(count),18,Ink),Gap(5),ratio));
         }
-        var freshSlice=usage.CacheKnown?Slice("新输入",input-cached,UsageTrend.Fresh):Slice("总输入",input,Slate);
-        var cacheSlice=usage.CacheKnown?Slice("缓存读取",cached,UsageTrend.Cache):
-            Stack(Row(UsageTrend.Dot(UsageTrend.Cache),Gap(5),T("缓存读取",12,Muted)),Gap(3),T("—",17,Muted));
+        var freshSlice=usage.CacheKnown?Slice("新输入",input-cached,UsageTrend.Fresh):Slice("总输入",usage.KnownInput,Slate);
+        var cacheSlice=Slice("缓存读取",usage.CacheKnown?cached:null,UsageTrend.Cache);
         if(!usage.CacheKnown)cacheSlice.ToolTip="部分调用缺少有效缓存用量，无法拆分新输入和缓存。";
-        var outputSlice=Slice("输出用量",output,UsageTrend.Output);
-        outputSlice.ToolTip=usage.Reasoning is long thought?$"含推理 {thought:N0} Token":"部分调用缺少推理用量，显示总输出。";
+        var outputSlice=Slice("输出用量",usage.KnownOutput,UsageTrend.Output);
+        outputSlice.ToolTip=!usage.HasOutput?"部分调用缺少输出用量。":
+            usage.Reasoning is long thought?$"含推理 {thought:N0} Token":"部分调用缺少推理用量，显示总输出。";
         var slices=new System.Windows.Controls.Primitives.UniformGrid{Rows=1,Children={freshSlice,cacheSlice,outputSlice}};
         var cost=report.Cost;
         var headline=new System.Windows.Controls.Primitives.UniformGrid{Rows=1};
         foreach(string id in layout.Visible("headline")){
             var stat=id switch{
-                "total"=>Stat("总 Token",Statistic(id,K(total),19,Ink),$"{report.Count:N0} 次"),
+                "total"=>Stat(usage.MissingTotals>0?"已知 Token":"总 Token",Statistic(id,Recorded(total,usage.MissingTotals),19,Ink),$"{report.Count:N0} 次"),
                 "cost"=>Stat(cost.Partial?$"预估费用 · {cost.Missing:N0} 次未计价":"预估费用",
                     Statistic(id,cost.Dollars,19,Accent),cost.Yuan),
                 _=>Stat("缓存命中率",Statistic(id,P(usage.Hit),19,Accent),
                     usage.CacheKnown?$"命中 {K(cached)}":"缓存记录不全",UsageTrend.Cache)
             };
             if(id=="cost")stat.ToolTip=cost.Explanation;
+            if(id=="total" && usage.MissingTotals>0)stat.ToolTip=$"有 {usage.MissingTotals:N0} 步未记录总量，仅合计已知用量。";
             headline.Children.Add(stat);
         }
         var totals=heading==null?Stack(headline):Stack(heading,Gap(8),headline);
         if(layout.Shows("distribution","numbers")){
             totals.Children.Add(Gap(9));totals.Children.Add(slices);
         }
-        if(layout.Shows("distribution","bar")){
+        if(split && layout.Shows("distribution","bar")){
             FillDistribution(distribution);
             totals.Children.Add(Gap(8));totals.Children.Add(distribution);
         }
@@ -583,7 +586,7 @@ class Panels(Preferences preferences, Action refresh, Action exit)
         heat.Children.Add(Cells((55,Gap(1)),(-1,Cells(hours))));
         for(int i=0;i<report.Days;i++){
             DateTime day=report.Since.AddDays(i);
-            var band=new HourlyBand(day,report.Hours[i],Heat);
+            var band=new HourlyBand(day,report.Hours[i],report.MissingByHour[i],Heat);
             heat.Children.Add(Cells((55,T(day.ToString("MM/dd"),12,Muted)),(-1,band)));
         }
         return Section(heat,12);
@@ -592,7 +595,9 @@ class Panels(Preferences preferences, Action refresh, Action exit)
     {
         var perf = Stack(SectionHeading("M1 8 H4 L6 2 L9 14 L11 8 H15","模型表现"), Gap(5), T("仅统计整轮使用同一模型和档位的已完成轮次，含工具和等待时间。", 12, Muted), Gap());
         Grid PerfRow(string a,string b,string c,string d,double? rate=null,long? ms=null)=>Cells((-1,ModelLabel(a,12)),(8,Gap(1)),(58,T(b,12,Muted)),(103,T(c,12,ToneFor("速度",rate))),(132,T(d,12,ToneFor("首字",ms/1000d))));
-        perf.Children.Add(PerfRow("模型 / 思考档位", "轮次", "轮均 t/s", "首字延迟中位数"));
+        var header=PerfRow("模型 / 思考档位", "轮次", "轮均 t/s", "首字延迟中位数");
+        header.ToolTip="轮均速度只计输出量和耗时完整的轮次，首字中位数只计有首字记录的轮次。";
+        perf.Children.Add(header);
         foreach (var g in report.Models)
         {
             perf.Children.Add(Gap(6));
@@ -611,7 +616,7 @@ class Panels(Preferences preferences, Action refresh, Action exit)
         void Render(bool animate)
         {
             var groups=report.Ranks[rankGroup];
-            var ranked=groups.Select(g=>(g.Name,g.Tokens,g.Calls,g.Cost,
+            var ranked=groups.Select(g=>(g.Name,g.Tokens,g.Calls,g.Cost,g.MissingTotals,
                 Value:rankMetric switch{0=>g.Tokens,1=>g.Calls,_=>g.Cost.Usd}));
             var ordered=ranked.OrderByDescending(g=>g.Value).ThenByDescending(g=>g.Tokens).ToArray();
             decimal sum=ordered.Sum(g=>g.Value);
@@ -620,9 +625,11 @@ class Panels(Preferences preferences, Action refresh, Action exit)
                 double share=sum>0?(double)(item.Value/sum):0;
                 var name=rankGroup==1?ModelLabel(item.Name,12,Ink,true):
                     T(string.IsNullOrWhiteSpace(item.Name)?"未命名":item.Name,12,Ink,true,item.Name);
-                var badge=Box(T(rankMetric==2 && item.Cost.Priced==0?"—":P(share*100),11,Accent,true),SelectedFill,0,5);
+                bool unknown=sum<=0 || rankMetric==2 && item.Cost.Priced==0 || rankMetric==0 && report.Tokens.MissingTotals>0;
+                var badge=Box(T(unknown?"—":P(share*100),11,Accent,true),SelectedFill,0,5);
                 badge.Padding=new(5,2,5,2);
-                var tokens=T(K(item.Tokens),12,rankMetric==0?Ink:Muted,rankMetric==0);
+                var tokens=T(Recorded(item.Tokens,item.MissingTotals),12,rankMetric==0?Ink:Muted,rankMetric==0);
+                if(item.MissingTotals>0)tokens.ToolTip=$"{item.MissingTotals:N0} 次调用缺少总量，仅合计已知用量。";
                 var calls=T($"{item.Calls:N0} 次",12,rankMetric==1?Ink:Muted,rankMetric==1);
                 var fee=T(item.Cost.Dollars+(item.Cost.Partial?"*":""),12,rankMetric==2?Accent:Ink,rankMetric==2,item.Cost.Explanation);
                 fee.TextAlignment=calls.TextAlignment=tokens.TextAlignment=TextAlignment.Right;
@@ -658,7 +665,7 @@ class Panels(Preferences preferences, Action refresh, Action exit)
     {
         readonly Brush[] colors;
 
-        public HourlyBand(DateTime day,long[] counts,Converter<long,Brush> heat)
+        public HourlyBand(DateTime day,long[] counts,int[] missing,Converter<long,Brush> heat)
         {
             colors=Array.ConvertAll(counts,heat);
             Height=17;
@@ -669,7 +676,9 @@ class Panels(Preferences preferences, Action refresh, Action exit)
                 int hour=Math.Clamp((int)(e.GetPosition(this).X*24/Math.Max(1,ActualWidth)),0,23);
                 if(hour==previous)return;
                 previous=hour;
-                detail.Content=$"{day:MM/dd} {hour:00}:00    {counts[hour]:N0} tokens";
+                string value=missing[hour]==0?$"{counts[hour]:N0} tokens":
+                    (counts[hour]>0?$"已知 {counts[hour]:N0} tokens · ":"")+$"{missing[hour]:N0} 次未记录总量";
+                detail.Content=$"{day:MM/dd} {hour:00}:00    {value}";
             };
         }
 

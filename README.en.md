@@ -82,6 +82,12 @@ Exit the old version before upgrading. If its bar is missing, run `.\CodexPulse.
 | :---: | :---: |
 | ![Steps in a task with multiple agents](assets/calls.png) | ![Totals across matching calls](assets/summary.png) |
 
+The [WPF build from `main`](#build-on-windows) is at 0.3.10. The download above is the published v0.3.1 release.
+
+**Incomplete records in 0.3.10.** A step keeps its recorded token total even when the breakdown is missing. A dash means unknown, zero means measured zero and ≥ marks a lower bound based on available totals. Steps without enough information for a cost estimate show 未定价.
+
+**Late records.** Usage is credited to the original turn. Requests explicitly attributed to separate sessions count separately. When a child record has no session ID, the app checks the response ID, model and usage against ancestor sessions to avoid counting a replay on a later date.
+
 **Timing.** Individual steps need matching successful requests from the optional local `%USERPROFILE%\.codex-lb\store.db`. The app checks response IDs, ownership, model and token counts. Speed divides non-reasoning output tokens by the time after the first token. Missing values appear as a dash. If no steps match, the timing columns collapse. Turn duration covers the entire turn, even with filters applied.
 
 **Tokens and cost.** Input includes cached input. Non-reasoning output can include tool arguments. Reasoning effort comes from recorded turn settings. The [offline price table](src/CodexPulse/UsageCost.cs) estimates USD cost using standard [API text prices](https://developers.openai.com/api/docs/pricing). Unknown prices are excluded from cost totals. Tool charges, special service tiers and subscription billing may differ. Anomalies include a cache hit rate below 60%, an estimated step cost of at least $0.30 or a first token taking over 8 seconds. A fresh conversation can legitimately have low cache usage.
@@ -115,6 +121,8 @@ pwsh -File ./scripts/package.ps1
 ```
 
 The [packaging script](scripts/package.ps1) builds from an extracted source archive, verifies both ZIPs and runs the portable executable's offline self-test. The first publish restores runtime packs from NuGet. Outputs appear in `artifacts/release-*/dist/`. Update the allowlist when adding source files or public assets. [Windows CI](.github/workflows/ci.yml) runs the same script.
+
+The repository also contains a separate Windows prototype in `src/CodexPulse.Rust`. The packaging script covers the WPF app only. To test the prototype, run `cargo test --locked --manifest-path src/CodexPulse.Rust/Cargo.toml` from the repository root.
 
 ## License
 

@@ -238,7 +238,7 @@ sealed partial class HoverSheet
             allowances.Visibility=s.Short!=null || s.Week!=null?Visibility.Visible:Visibility.Collapsed;
         if(meter!=null){
             var u=s.Latest?.U;
-            bool available=u!=null && s.Window>0;
+            bool available=u is {MissingTotals:0} && s.Window>0;
             Set("method",!available?"":s.Breakdown!=null?"分类估算":"按调用");
             fields["method"].ToolTip=s.Breakdown==null?"当前记录只有调用用量":s.Breakdown.Counts.Sum()>u?.Total?
                 "本地分类已按记录总量等比折算。":"可见文本在本地分词，图片和加密内容等差额计入其他。";
@@ -254,25 +254,25 @@ sealed partial class HoverSheet
             costCard.ToolTip=latest==null?"暂无调用记录":$"最近一次调用 · {latest.At:HH:mm:ss}\n{cost.CallTip}";
         }
         Set("hit",P(s.Total.Hit));
-        Set("tokens",K(s.Total.Total));
+        Set("tokens",Recorded(s.Total.Total,s.Total.MissingTotals));
         if(sessionHeading!=null){
-            Set("total",K(s.Total.Total));
+            Set("total",Recorded(s.Total.Total,s.Total.MissingTotals));
             Set("calls",$"{s.Calls.Length:N0}");
             Set("turns",$"{s.Turns.Length:N0}");
             Set("sessionHit",P(s.Total.Hit));
             Set("compactions",$"{s.Compacts.Length:N0}");
             sessionHeading.ToolTip=(s.Total.CacheKnown?$"缓存 {s.Total.Cached:N0}":"缓存用量未完整记录")+
-                $" / 输入 {s.Total.Input:N0}"+string.Concat(s.Compacts.Reverse().Take(10)
-                .Select(m=>$"\n{m.At:MM/dd HH:mm}  压缩前后    {K(m.Before)} → "+(m.After>0?K(m.After):"等待下一次调用")));
+                $" / 输入 {Exact(s.Total.KnownInput)}"+string.Concat(s.Compacts.Reverse().Take(10)
+                .Select(m=>$"\n{m.At:MM/dd HH:mm}  压缩前后    {Tokens(m.Before)} → "+(m.Waiting?"等待下一次调用":Tokens(m.After))));
         }
         if(turnDetails!=null){
             var x=s.Turns.LastOrDefault();
             Set("completed",x==null?"暂无完成记录":x.At.ToString("MM/dd HH:mm:ss 结束"));
             Set("duration",Sec(x?.Duration));
             Set("tools",Sec(x?.Tools));
-            Set("output",x==null?"—":K(x.Output));
+            Set("output",Tokens(x?.Output));
             Set("requests",x==null?"—":$"{x.Count:N0}");
-            turnDetails.ToolTip=x==null?null:$"{x.At:MM/dd HH:mm:ss}    输出 {x.Output:N0} tokens\n工具耗时按重叠区间合并。";
+            turnDetails.ToolTip=x==null?null:$"{x.At:MM/dd HH:mm:ss}    输出 {Exact(x.Output)} tokens\n工具耗时按重叠区间合并。";
         }
     }
 }

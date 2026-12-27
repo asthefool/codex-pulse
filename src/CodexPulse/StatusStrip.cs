@@ -131,7 +131,7 @@ sealed class StatusStrip : StackPanel
                 "5 小时"=>"5h "+(Valid(s?.Short)?P(s!.Short!.Left):"—"),
                 "周额度"=>"周 "+(Valid(s?.Week)?P(s!.Week!.Left):"—"),
                 "命中率"=>"缓存 "+P(s?.Total.Hit),
-                "会话"=>"累计 "+(s!=null?K(s.Total.Total):"—"),
+                "会话"=>"累计 "+(s!=null?Recorded(s.Total.Total,s.Total.MissingTotals):"—"),
                 _=>Model(s)
             };
             Tint(part.number,Stage(key,key switch { "速度"=>speed, "首字"=>turn?.Ttft/1000d, "上下文"=>s?.Context, _=>null }));

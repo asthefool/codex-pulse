@@ -136,6 +136,15 @@ static class UI
         return rail;
     }
     public static string K(double n) => n >= 1e9 ? $"{n / 1e9:0.##}B" : n >= 1e6 ? $"{n / 1e6:0.##}M" : n >= 1000 ? $"{n / 1000:0.#}k" : $"{n:0}";
+    public static string Tokens(long? n)=>n is long v?K(v):"—";
+    public static string Exact(long? n)=>n?.ToString("N0")??"—";
+    public static string Recorded(long total,int missing){
+        if(missing==0)return K(total);
+        if(total<=0)return "—";
+        // 下界只能向下截断，不能把已知的 1,999 写成至少 2k。
+        long unit=total>=1_000_000_000?10_000_000:total>=1_000_000?10_000:total>=1_000?100:1;
+        return "≥"+K(total/unit*unit);
+    }
     public static string P(double? n) => n >= 0 ? $"{n:0.#}%" : "—";
     public static string Sec(long? n) => n >= 0 ? $"{n / 1000d:0.##}s" : "—";
     public static string Rate(double? n) => n >= 0 ? $"{n:0.0}" : "—";
@@ -251,9 +260,15 @@ static class UI
         var profile=s?.Started!=null?s.ActiveProfile:s?.Latest?.Profile;
         return profile is {} p?ProfileName(p,compact):"Codex";
     }
-    public static double Avg(Snapshot s)
+    // 从尾部收集最近的有效读数，缺失项不占样本数。图表仍按先后顺序绘制。
+    internal static double[] Recent<T>(T[] samples,int limit,Func<T,double> read)
     {
-        var a = s.Turns.Where(t => t.Duration > 0 && t.Output > 0).ToArray();
-        return a.Length > 0 ? 1000d * a.Sum(t => t.Output) / a.Sum(t => t.Duration) : -1;
+        var values=new double[Math.Min(limit,samples.Length)];
+        int start=values.Length;
+        for(int i=samples.Length-1;i>=0 && start>0;i--){
+            double n=read(samples[i]);
+            if(n>=0 && double.IsFinite(n))values[--start]=n;
+        }
+        return start==0?values:values[start..];
     }
 }
