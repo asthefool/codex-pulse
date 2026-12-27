@@ -793,31 +793,143 @@ static class Check
         }
         Draw();
         var rows=((StackPanel)view.Viewer.Content).Children;
-        Require(view.ActiveId=="s0" && view.Count==15 && rows.Count==15,"当前会话单列无重复");
+        Require(view.ActiveId=="s0" && view.Count==15 && rows.Count>1 && rows.Count<15,"当前会话单列无重复");
         var first=rows[0];
         view.Viewer.ScrollToVerticalOffset(125);view.UpdateLayout();
         frame=frame with{All=[..all.Take(15),all[15] with{Last=now,Started=now}]};
         Draw();
+        Require(frame.NextStatusChange(now.Ticks)==now.AddMinutes(10).Ticks &&
+            frame.NextStatusChange(now.AddMinutes(10).Ticks)==long.MaxValue,"无新日志的进行中会话仅在到期时触发一次刷新");
         Require(rows[0]==first && view.Viewer.VerticalOffset>120,"滚动浏览时活动变化不重排行");
         first.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice,Environment.TickCount,MouseButton.Left)
             {RoutedEvent=UIElement.MouseLeftButtonUpEvent});
         Require(opened=="s1" && view.ActiveId=="s0","固定子代理不改变当前聊天");
         frame=frame with{Active="s1",All=all[1..]};Draw();
-        Require(view.ActiveId=="s1" && view.Count==14 && !rows.Contains(first),"切换聊天清除旧行");
+        Require(view.ActiveId=="s1" && view.Count==14 && !rows.Cast<Border>().Any(row=>
+            System.Windows.Automation.AutomationProperties.GetName(row).StartsWith("会话 1，")),"切换聊天清除旧行");
         frame=new("s0",Enumerable.Range(0,175).Select(Item).ToArray(),175,"");Draw();
-        Require(rows.Count==174 && rows.Cast<Border>().Count(row=>row.Child!=null)<30,"长列表按视口创建会话内容");
+        Require(view.Count==174 && rows.Count<16 && view.Viewer.ScrollableHeight>8500,"长列表按视口创建会话内容");
         view.Viewer.ScrollToBottom();view.UpdateLayout();
-        var last=(Border)rows[173];
+        var last=(Border)rows[rows.Count-1];
         Require(last.Child is {Visibility:Visibility.Visible} &&
             System.Windows.Automation.AutomationProperties.GetName(last).StartsWith("会话 174，"),"跳到末尾后显示正确会话");
         last.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice,Environment.TickCount,MouseButton.Left)
             {RoutedEvent=UIElement.MouseLeftButtonUpEvent});
         Require(opened=="s174","滚动后点击末行打开对应会话");
         view.Viewer.ScrollToTop();view.UpdateLayout();
-        Require(((Border)rows[0]).Child is {Visibility:Visibility.Visible} &&
-            last.Child.Visibility==Visibility.Collapsed,"回到顶部重新显示首行并跳过屏外布局");
+        Require(((Border)rows[0]).Child is {Visibility:Visibility.Visible} && !rows.Cast<Border>().Any(row=>
+            System.Windows.Automation.AutomationProperties.GetName(row).StartsWith("会话 174，")),"回到顶部重新显示首行并回收屏外布局");
+        for(int i=0;i<24;i++){
+            view.Viewer.ScrollToVerticalOffset(i*365);view.UpdateLayout();
+            Require(rows.Count is >0 and <16,"反复滚动后只保留视口附近的会话内容");
+        }
+        Border Reading()=>rows.Cast<Border>().First(row=>row.TranslatePoint(new Point(),view.Viewer).Y>=-1);
+        var reading=Reading();
+        string title=System.Windows.Automation.AutomationProperties.GetName(reading);
+        size=new(498,575);Draw();
+        Require(Reading()==reading && System.Windows.Automation.AutomationProperties.GetName(Reading())==title,
+            "改变窗口行数后保留可见会话及对应控件");
+        view.Viewer.ScrollToBottom();view.UpdateLayout();
+        size=new(498,408);Draw();
+        Require(Math.Abs(view.Viewer.VerticalOffset-view.Viewer.ScrollableHeight)<1,"缩小窗口时末行仍然可见");
+        view.Viewer.ScrollToTop();view.UpdateLayout();
+        view.Update(frame,null,true);view.UpdateLayout();
+        Require(System.Windows.Automation.AutomationProperties.GetName(rows[0]).StartsWith("会话 1，子代理 · 会话 0"),
+            "滚动复用后子代理仍显示正确的上级会话");
         frame=new("",[],0,"");Draw();
         Require(view.ActiveId==null && rows.Count==0,"会话列表空状态");
+
+        var local=new SessionList(new ScrollViewer{VerticalScrollBarVisibility=ScrollBarVisibility.Hidden},id=>opened=id,true);
+        var source=Item(0);
+        var agent=Item(1) with{
+            Info=new("s1","","核对缓存命中","Project-A","s0",""),
+            Calls=[new(now,"gpt-6.3-astra","one","sample",source.Total){Effort="persistent"}]
+        };
+        var results=new Frame("",[source,agent,..all.Skip(2)],16,"");
+        local.Update(results,null,true);
+        void Arrange(){
+            local.Measure(size);local.Arrange(new Rect(size));local.UpdateLayout();
+        }
+        Arrange();
+        var field=Elements(local).OfType<TextBox>().SingleOrDefault();
+        Require(field!=null && !Elements(view).OfType<TextBox>().Any(),"独立窗口提供搜索，嵌入面板保持宿主输入焦点");
+        field!.Text=" project-a 缓存  ASTRA ";Arrange();
+        Require(local.Count==1 && local.Rows.Children.Count==1 && local.Viewer.VerticalOffset==0,
+            "中英文关键词可跨标题、项目和模型查找");
+        void Press(string label){
+            var control=Elements(local).OfType<Border>().Single(b=>
+                System.Windows.Automation.AutomationProperties.GetName(b)==label);
+            control.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice,Environment.TickCount,MouseButton.Left)
+                {RoutedEvent=UIElement.MouseLeftButtonUpEvent});
+            Arrange();
+        }
+        Press("主会话");
+        Require(local.Count==0 && Elements(local).OfType<TextBlock>().Any(t=>t.Text=="没有匹配的会话"),
+            "会话类型与关键词叠加，空结果能与空历史区分");
+        Press("子代理");
+        field.Text="持续 会话 0";Arrange();
+        Require(local.Count==1,"可按上级标题和显示档位查找子代理");
+        local.Rows.Children[0].RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice,Environment.TickCount,MouseButton.Left)
+            {RoutedEvent=UIElement.MouseLeftButtonUpEvent});
+        Require(opened=="s1","过滤后点击命中对应的子代理");
+        Press("清空搜索");
+        Require(field.Text=="" && local.Count==1,"清空输入保留会话类型");
+        Press("全部");
+        local.Viewer.ScrollToVerticalOffset(160);Arrange();
+        var anchor=local.Rows.Children[4];
+        double y=anchor.TranslatePoint(new Point(),local).Y;
+        var fewer=results with{All=results.All.Where(s=>s.Info.Id!="s0").ToArray()};
+        local.Update(fewer,"s1",false);Arrange();
+        Require(local.Rows.Children[3]==anchor && Math.Abs(anchor.TranslatePoint(new Point(),local).Y-y)<2,
+            "上方会话移除时按原行保持阅读位置");
+    }
+
+    static void SessionKeysRegression()
+    {
+        var app=Application.Current;
+        var shutdown=app.ShutdownMode;
+        var dark=UI.Dark;
+        var window=DashboardWindow.Create(true);
+        app.ShutdownMode=ShutdownMode.OnExplicitShutdown;
+        try{
+            window.WindowStartupLocation=WindowStartupLocation.Manual;
+            window.Left=window.Top=-16000;
+            window.ShowActivated=window.ShowInTaskbar=false;
+            window.Show();
+            window.UpdateLayout();
+            var find=ApplicationCommands.Find;
+            Require(find.CanExecute(null,window) && find.InputGestures.OfType<KeyGesture>().Any(g=>
+                g.Key==Key.F && g.Modifiers==ModifierKeys.Control),"独立窗口支持 Ctrl+F");
+            find.Execute(null,window);
+            window.UpdateLayout();
+            var view=Elements(window).OfType<SessionList>().Single();
+            var box=Elements(view).OfType<TextBox>().Single();
+            bool Press(UIElement element,Key key){
+                var e=new KeyEventArgs(Keyboard.PrimaryDevice,PresentationSource.FromVisual(window),Environment.TickCount,key)
+                    {RoutedEvent=Keyboard.PreviewKeyDownEvent};
+                element.RaiseEvent(e);
+                if(!e.Handled){e.RoutedEvent=Keyboard.KeyDownEvent;element.RaiseEvent(e);}
+                window.UpdateLayout();
+                return e.Handled;
+            }
+            box.Text="没有这条记录";
+            find.Execute(null,box);
+            Require(box.SelectedText==box.Text && Press(box,Key.Escape) && box.Text=="" &&
+                window.IsVisible && view.Count>0,"再次查找选中现有关键词，Esc 先清空");
+            box.Text="gpt";
+            Require(view.Count>0 && Press(box,Key.Down) && Press(view.Rows.Children[0],Key.Escape) &&
+                box.Text=="" && FocusManager.GetFocusedElement(window)==box && window.IsVisible,
+                "在结果行按 Esc 清空搜索并返回输入框");
+            Require(Press(box,Key.Down) && Press(view.Rows.Children[0],Key.End) &&
+                view.Viewer.VerticalOffset>=view.Viewer.ScrollableHeight-1,"向下进入结果，End 跳到最后一行");
+            Require(Press(view.Rows.Children[^1],Key.Enter) &&
+                FocusManager.GetFocusedElement(window) is Border tab &&
+                System.Windows.Automation.AutomationProperties.GetName(tab)=="概览","打开会话后焦点离开隐藏的搜索页");
+        }finally{
+            window.Close();
+            app.ShutdownMode=shutdown;
+            UI.Dark=dark;
+        }
     }
 
     static void SettingsRegression()
@@ -1134,6 +1246,89 @@ static class Check
             initial.Calls.Length==1,"新轮清零，压缩后补写不污染先前快照");
     }
 
+    static void RefreshRegression()
+    {
+        var at=new DateTimeOffset(2026,1,6,12,0,0,TimeSpan.Zero);
+        string Line(string type,object payload)=>JsonSerializer.Serialize(new{timestamp=at,type,payload})+"\r\n";
+        string Step(string id,int n,string turn="t")=>Line("token_usage_record",new{thread_id="s",turn_id=turn,response_id=id,
+            model="gpt-6.3-astra",usage=new{input_tokens=n,cached_input_tokens=10,output_tokens=5,total_tokens=n+5}});
+        string a=Step("one",100),b=Step("two",200),c=Step("add",300);
+        var ledger=new Ledger(new("s","","测试","项目","",""));
+        using var padded=new MemoryStream(System.Text.Encoding.UTF8.GetBytes("\uFEFF  \t"+a));
+        ledger.Read(padded);
+        Require(ledger.Freeze().Calls is [{Response:"one"}],"带 BOM 或行首空白的记录不能漏读");
+
+        ledger=new(ledger.Info);
+        var stamp=at.UtcDateTime;
+        Snapshot Read(string text,int seconds,int created=0){
+            using var stream=new MemoryStream(System.Text.Encoding.UTF8.GetBytes(text));
+            ledger=ledger.Refresh(stream,new(stream.Length,stamp.AddSeconds(created),stamp.AddSeconds(seconds)));
+            return ledger.Freeze();
+        }
+        var partial=Read(a+b[..^1],0);
+        long end=ledger.Offset;
+        Require(partial.Calls is [{Response:"one"}] && end==a.Length &&
+            ReferenceEquals(partial,Read(a+b[..^1],0)) && ledger.Offset==end,
+            "半行不能提前消费，相同内容不替换已发布快照");
+        var appended=Read(a+b,1);
+        Require(appended.Calls is [{Response:"one"},{Response:"two"}] &&
+            appended.Calls[0]==partial.Calls[0] && appended.Total.Total==310 && partial.Total.Total==105,
+            "只补换行即可接续完整记录，旧快照不变");
+        var replaced=Read(b+c,2);
+        Require(replaced.Calls is [{Response:"two"},{Response:"add"}] && replaced.Total.Total==510,
+            "原路径等长覆盖重新统计");
+        Require(Read(a+c,2).Calls is [{Response:"one"},{Response:"add"}],
+            "检查点改变时，即使时间戳和长度未变也不能复用旧用量");
+        string pad=Line("world_state",new{data=new string('a',70000)});
+        var large=Read(pad+a+pad,3);
+        Require(large.Calls is [{Response:"one"}] && large.Total.Total==105,"替换为更大的文件时从头读取");
+        var larger=Read(pad+b+pad+c,4);
+        Require(larger.Calls is [{Response:"two"},{Response:"add"}] && larger.Total.Total==510,
+            "重写文件中部后继续追加，不能拼接两份历史");
+        Require(Read(pad+a+pad+c,4,1).Total.Total==410 && Read("",5,1).Calls.Length==0 &&
+            Read(a,6,1).Calls is [{Response:"one"}],"创建时间改变、清空和重新写入都能恢复");
+        var prefix=a+Line("response_item",new{type="message",content=new string('x',170000)});
+        var before=Read(prefix[..^1],7,1);
+        var after=Read(prefix+c,8,1);
+        Require(before.Calls.Length==1 && after.Calls.Length==2 && after.Total.Total==410 &&
+            ledger.Offset==prefix.Length+c.Length,"超长正文写完后按行继续读，不改变步号");
+        ledger=new(ledger.Info);
+        Require(Read(a+b[..^1]+" ",9).Calls.Length==1 && Read(a+b,9).Total.Total==310,
+            "长度与时间戳不变时也能核对原地补齐的换行");
+
+        ledger=new(ledger.Info);
+        var ctx=new ContextIndex(ledger.Info);
+        string text="";
+        string Body(string message)=>Line("response_item",new{type="message",role="assistant",content=message});
+        Composition? Append(string part){
+            text+=part;
+            using var file=new MemoryStream(System.Text.Encoding.UTF8.GetBytes(text));
+            ledger=ledger.Refresh(file,new(file.Length,stamp,stamp),ctx);
+            var snapshot=ledger.Freeze();
+            var result=ctx.Offset==ledger.Offset?ctx.Match(snapshot):ctx.Read(file,snapshot,ledger.Offset);
+            var fresh=new Ledger(ledger.Info);
+            file.Position=0;fresh.Read(file);
+            var reference=fresh.Freeze();
+            var rebuilt=new ContextIndex(ledger.Info).Read(file,reference,fresh.Offset);
+            Require(ctx.Offset==ledger.Offset && ledger.Offset==fresh.Offset && snapshot.Calls.SequenceEqual(reference.Calls) &&
+                snapshot.Total==reference.Total && snapshot.Skipped==reference.Skipped && result?.Response==rebuilt?.Response &&
+                (result?.Counts??[]).SequenceEqual(rebuilt?.Counts??[]),"增量分类与用量必须和完整读取一致");
+            return result;
+        }
+        var old=Append(Body("hello")+a);
+        Require(old?.Counts[1]==1 && Append(Body("hello world")+a)?.Counts[1]==1,
+            "共享解析不能把下一步正文计入重放的旧响应");
+        var second=Append(Step("two",200,"next"));
+        Require(second?.Counts[1]==3 && Append(Body("hello")+c)?.Response=="two" && old!.Counts[1]==1,
+            "增量读取时旧轮补写不覆盖最新分类，也不改写先前快照");
+        string compact=Line("compacted",new{message="hello world"});
+        Require(Append(compact)==null,"压缩后等待下一条用量时不沿用旧分类");
+        string noId=Step("",400,"next");
+        Require(Append(Body("hello")+"\r\n"+noId[..^1])==null && Append("\n") is {} last &&
+            last.Counts[7]==2 && last.Counts[1]==1 && last.Response==ledger.Freeze().Latest?.Response,
+            "压缩摘要、空行和分段写入的匿名响应按原始行号对齐");
+    }
+
     static void LedgerRegression()
     {
         var at=new DateTimeOffset(new DateTime(2026,1,6,10,0,0,DateTimeKind.Local));
@@ -1422,11 +1617,13 @@ static class Check
         UsageRegression();
         RollupRegression();
         EffortRegression();
+        RefreshRegression();
         LedgerRegression();
         TimingRegression();
         OverviewRegression();
         CallsRegression();
         SessionsRegression();
+        SessionKeysRegression();
         SettingsRegression();
         EditorRegression();
         LayoutRegression(sample);

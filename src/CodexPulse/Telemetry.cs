@@ -132,7 +132,8 @@ record Snapshot(Meta Info, Call[] Calls, Turn[] Turns, Compact[] Compacts, Usage
     internal int? LatestIndex {get;init;}
     public Call? Latest => LatestIndex is int i ? Calls.ElementAtOrDefault(i) : Calls.LastOrDefault();
     public double Context => Window>0 && Latest?.U is {MissingTotals:0} u ? 100d*u.Total/Window : -1;
-    public bool Busy => Started != null && DateTime.Now - Last < TimeSpan.FromMinutes(10);
+    internal long BusyUntilTicks=>Started==null?0:Last.Ticks+TimeSpan.FromMinutes(10).Ticks;
+    public bool Busy => Started != null && DateTime.Now.Ticks<BusyUntilTicks;
 }
 class Ledger(Meta info)
 {
@@ -236,18 +237,27 @@ class Ledger(Meta info)
         Consume(Encoding.UTF8.GetBytes(line));
         ordinal++;
     }
-    void Consume(ReadOnlyMemory<byte> line)
+    void Consume(ReadOnlyMemory<byte> line)=>Consume(line,null);
+    void Consume(ReadOnlyMemory<byte> line,ContextIndex? index)
     {
         try
         {
             using var doc = JsonDocument.Parse(line);
-            var r = doc.RootElement; string kind = r.S("type"); var p = r.V("payload");
+            var r=doc.RootElement;
+            Parse(r);
+            index?.Observe(r,latestIndex<0?"":calls[latestIndex].Response,ordinal);
+        }
+        catch (Exception e) when (e is JsonException or InvalidOperationException or FormatException) { skipped++; }
+        void Parse(JsonElement r)
+        {
+            string kind = r.S("type"); var p = r.V("payload");
+            if(kind is "response_item" or "world_state")return;
             // 子代理可以继承其他会话的整段历史。只信本文件首条元数据，避免嵌套的元数据覆盖边界。
             if(kind=="session_meta"){
                 if(ordinal==0 && p.S("id")==Info.Id)firstOwnRecord=p.N("subagent_history_start_ordinal");
                 return;
             }
-            if (!r.V("timestamp").TryGetDateTimeOffset(out var dto)) return;
+            if (r.V("timestamp") is not {ValueKind:JsonValueKind.String} time || !time.TryGetDateTimeOffset(out var dto)) return;
             DateTime at = dto.LocalDateTime;
             string threadId=p.S("thread_id");
             if(threadId!="" && threadId!=Info.Id)return;
@@ -352,22 +362,55 @@ class Ledger(Meta info)
                     break;
             }
         }
-        catch (Exception e) when (e is JsonException or InvalidOperationException or FormatException) { skipped++; }
     }
-    // 只消费完整换行，正在追加的最后一行留至下一次。
-    public bool Poll()
+    // 文件实际长度包含写到一半的行，Offset 仅表示已成功消费的完整行。
+    internal readonly record struct Revision(long Length,DateTime Created,DateTime Written)
     {
-        using var stream = new FileStream(Info.File, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536);
-        if (stream.Length <= Offset) return false;
-        stream.Position = Offset;
-        long before = Offset;
-        Read(stream);
-        return Offset != before;
+        public static Revision From(FileInfo file)=>new(file.Length,file.CreationTimeUtc,file.LastWriteTimeUtc);
+        public static Revision From(FileStream stream)=>new(stream.Length,
+            File.GetCreationTimeUtc(stream.SafeFileHandle),File.GetLastWriteTimeUtc(stream.SafeFileHandle));
     }
-    internal void Read(Stream stream)
+    Revision? observed;
+    int boundary;
+    internal Ledger Poll(FileInfo? file=null,bool verify=false,ContextIndex? context=null)
+    {
+        if(!verify && file!=null && observed==Revision.From(file))return this;
+        using var stream=new FileStream(Info.File,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete,1);
+        return Refresh(stream,Revision.From(stream),context);
+    }
+
+    internal Ledger Refresh(Stream stream,Revision revision,ContextIndex? context=null)
+    {
+        // 同一路径可能被同步工具整份替换，长度甚至会增加。先核对已读部分，再决定是否续读。
+        bool reset=observed is {} old && (revision.Created!=old.Created || revision.Length<old.Length ||
+            revision.Length==old.Length && revision.Written!=old.Written || !MatchesBoundary(stream));
+        var log=reset?new Ledger(Info):this;
+        long scanned=log.observed?.Length??0;
+        // 定期核对时，未增长的半行也可能已经被原地补齐。
+        if(scanned==revision.Length && log.Offset<scanned)scanned=log.Offset;
+        if(revision.Length>scanned){
+            long through=Lines.LastComplete(stream,scanned,revision.Length);
+            if(through>log.Offset){
+                stream.Position=log.Offset;
+                // 首次载入可跳过大段历史。追平后用量和分类共用新增行的解析结果。
+                if(log==this && Offset>0 && context?.Offset==Offset && ordinal>=firstOwnRecord){
+                    Offset=Lines.ReadUtf8(stream,line=>Consume(line,context),true,()=>ordinal++,through:through,includeItems:true);
+                    context.Advance(Offset,ordinal);
+                }else log.Read(stream,through);
+                if(log.Offset!=through)throw new EndOfStreamException();
+                log.boundary=Lines.Boundary(stream,through);
+            }
+        }
+        log.observed=revision;
+        return log;
+    }
+    internal bool MatchesBoundary(Stream stream)=>Offset==0 ||
+        stream.Length>=Offset && Lines.Boundary(stream,Offset)==boundary;
+
+    internal void Read(Stream stream,long through=long.MaxValue)
     {
         // 首条元数据确定继承边界后，只查找换行，不再拼接、解码继承的大段正文。
-        Offset=Lines.ReadUtf8(stream,Consume,true,()=>ordinal++,()=>ordinal<firstOwnRecord);
+        Offset=Lines.ReadUtf8(stream,Consume,true,()=>ordinal++,()=>ordinal<firstOwnRecord,through);
     }
 }
 
@@ -376,12 +419,47 @@ class Ledger(Meta info)
 // 在字节层面找换行，兼容 CRLF、跨块 UTF-8 和写入中的半行。
 static class Lines
 {
+    // 从新增字节末尾找最后一个换行。持续写入大段正文时，不反复拼接尚未写完的行。
+    internal static long LastComplete(Stream stream,long start,long end)
+    {
+        Span<byte> buffer=stackalloc byte[4096];
+        while(end>start){
+            var block=buffer[..(int)Math.Min(buffer.Length,end-start)];
+            end-=block.Length;
+            stream.Position=end;
+            stream.ReadExactly(block);
+            int i=block.LastIndexOf((byte)'\n');
+            if(i>=0)return end+i+1;
+        }
+        return 0;
+    }
+
+    // 小文件核对全文。长历史只采样开头、中间和已读末尾，不保存正文。
+    internal static int Boundary(Stream stream,long end)
+    {
+        const int size=1024;
+        Span<byte> buffer=stackalloc byte[3*size];
+        if(end<=buffer.Length){
+            buffer=buffer[..(int)end];
+            stream.Position=0;
+            stream.ReadExactly(buffer);
+        }else{
+            for(int i=0;i<3;i++){
+                stream.Position=i==0?0:i==1?(end-size)/2:end-size;
+                stream.ReadExactly(buffer.Slice(i*size,size));
+            }
+        }
+        var hash=new HashCode();
+        hash.AddBytes(buffer);
+        return hash.ToHashCode();
+    }
+
     public static long Read(Stream stream,Action<string> take,bool telemetry)=>
         ReadUtf8(stream,line=>take(Encoding.UTF8.GetString(line.Span)),telemetry);
 
     // 只在同步回调中使用缓冲区。历史汇总直接解析 UTF-8，不复制整行正文到 UTF-16。
     internal static long ReadUtf8(Stream stream,Action<ReadOnlyMemory<byte>> take,bool telemetry,
-        Action? advance=null,Func<bool>? inherited=null,long through=long.MaxValue)
+        Action? advance=null,Func<bool>? inherited=null,long through=long.MaxValue,bool includeItems=false)
     {
         long complete = stream.Position;
         byte[] buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(65536);
@@ -397,7 +475,7 @@ static class Lines
                 {
                     int end = Array.IndexOf(buffer, (byte)10, start, count - start);
                     var chunk = buffer.AsSpan(start, (end < 0 ? count : end) - start);
-                    if (!skip && telemetry && partial.Length == 0 && chunk.Length >= 100)
+                    if (!skip && telemetry && !includeItems && partial.Length == 0 && chunk.Length >= 100)
                     {
                         var head = chunk[..100];
                         skip = head.IndexOf("\"type\":\"response_item\""u8) >= 0 || head.IndexOf("\"type\":\"world_state\""u8) >= 0;
@@ -410,6 +488,7 @@ static class Lines
                         ReadOnlyMemory<byte> line = partial.Length > 0
                             ? partial.GetBuffer().AsMemory(0,(int)partial.Length) : buffer.AsMemory(start,chunk.Length);
                         if (line.Span.StartsWith(Encoding.UTF8.Preamble)) line = line[3..];
+                        if(telemetry)while(!line.IsEmpty && line.Span[0] is (byte)' ' or (byte)'\t')line=line[1..];
                         if (!line.IsEmpty && (!telemetry || line.Span[0] == '{')) take(line);
                     }
                     // 起始序号包含已跳过的正文和世界状态，半行等下次读完再计数。

@@ -6,7 +6,7 @@ abstract class ListPage : DockPanel
     public ScrollViewer Viewer {get;}
     protected readonly StackPanel rows=new(){UseLayoutRounding=false};
     internal StackPanel Rows=>rows;
-    readonly double minimum;
+    protected readonly double minimum;
     protected ListPage(ScrollViewer viewer,double minimum)
     {
         Viewer=viewer;
@@ -21,7 +21,7 @@ abstract class ListPage : DockPanel
     // 外层行保留高度、焦点和滚动距离。只排版视口及上下缓冲区的文字和图标。
     protected virtual void SetRowVisible(Border row,bool visible)=>
         row.Child.Visibility=visible?Visibility.Visible:Visibility.Collapsed;
-    void UpdateViewport()
+    protected virtual void UpdateViewport()
     {
         if(rows.Visibility!=Visibility.Visible || Viewer.ViewportHeight<=0)return;
         double top=Viewer.VerticalOffset-2*minimum,bottom=Viewer.VerticalOffset+Viewer.ViewportHeight+2*minimum;
@@ -35,7 +35,7 @@ abstract class ListPage : DockPanel
         }
     }
     // 让首屏恰好容纳整数行，按物理像素累计舍入，避免高缩放时尾行只露半截。
-    protected void FitRows()
+    protected virtual void FitRows()
     {
         if(rows.Visibility!=Visibility.Visible)return;
         double height=Viewer.ViewportHeight;
@@ -133,7 +133,7 @@ sealed class PageStack : Grid
         int direction = tab > activeTab ? 1 : -1;
         activeTab = tab;
         Current = entries[tab].Page;
-        if ((slide || reopening) && Viewer.VerticalOffset>0) Viewer.ScrollToTop();
+        if ((reopening || slide && tab!=3) && Viewer.VerticalOffset>0) Viewer.ScrollToTop();
         // 实时读数原位更新，不重新启动或撤掉正在合成的切页动画。
         if (!slide && !reopening && previous==Current && Motion.On) return;
         bool animate = slide && Motion.On && previous?.Parent == this && previous != Current;

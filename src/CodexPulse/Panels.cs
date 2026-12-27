@@ -64,7 +64,7 @@ class Panels(Preferences preferences, Action refresh, Action exit)
     internal static Size DashboardSize(double availableWidth,double availableHeight)=>
         new(Math.Clamp(availableWidth,604,Width),Math.Clamp(availableHeight,444,Height));
     // 滑块与文字分层，换页时从上次实际显示的位置接续。
-    Action? selectTab;
+    Action? selectTab,focusTab;
     internal PanelSettings? Options;
     PanelLayout renderedLayout=preferences.Layout;
     Snapshot? headerSession;
@@ -87,6 +87,7 @@ class Panels(Preferences preferences, Action refresh, Action exit)
         mark.RenderTransform=new TransformGroup{Children={stretch,move}};
         var actions=new Action<bool>[Tabs.Length];
         int selected=Tab;
+        focusTab=()=>nav.Children[Tab].Focus();
         double Position(int i)=>VisualTreeHelper.GetOffset(track.Children[i]).X-VisualTreeHelper.GetOffset(mark).X;
         selectTab=()=>{
             if(selected==Tab)return;
@@ -216,7 +217,7 @@ class Panels(Preferences preferences, Action refresh, Action exit)
             UpdateHistory(frame,historyHost,history);
             pages.Updated(Tab,frame,s);
         }else if(Tab==3 && pages.Body(Tab) is SessionList sessions){
-            sessions.Update(frame,Pin,slide || reopening);
+            sessions.Update(frame,Pin,reopening);
             pages.Updated(Tab,frame,s);
         }else if(Tab==4 && Options!=null && pages.Has(4)){
             Options.Update(frame.Current,Active(frame.Current),SaveFailed,priorTheme);
@@ -226,6 +227,8 @@ class Panels(Preferences preferences, Action refresh, Action exit)
             pages.Replace(Tab,BuildPage(Tab,frame,s,slide || reopening || current==null),frame,s);
         }
         if(Tab==1)resetCalls=false;
+        // 隐藏页仍在视觉树内，切走后不能让输入继续落到会话搜索框。
+        if(Standalone && slide && Tab!=3 && pages.Current?.Child is SessionList)focusTab?.Invoke();
         pages.Show(Tab,slide,reopening);
         if(Interactive && Tab!=2 && !pages.Has(2) && (current==null || reopening))ScheduleHistory(dock,frame);
         return dock;
@@ -312,7 +315,7 @@ class Panels(Preferences preferences, Action refresh, Action exit)
             if(Tab==1)Page=number;
             well=Box(table,Motion.Paper,0,10);
         }else if(tab==3){
-            var sessions=new SessionList(scroll,id=>{Pin=id;Navigate(0);},LocalOnly,preferences.Layout);
+            var sessions=new SessionList(scroll,id=>{Pin=id;Navigate(0);},LocalOnly || Standalone,preferences.Layout);
             sessions.Update(frame,Pin,true);
             well=Box(sessions,Motion.Paper,0,10);
         }else well=Box(scroll,Motion.Paper,0,10);

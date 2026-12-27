@@ -62,10 +62,16 @@ sealed class ContextIndex(Meta meta)
     void Consume(ReadOnlyMemory<byte> line,string? target){
         try{
             using var doc=JsonDocument.Parse(line);
-            var r=doc.RootElement;var p=r.V("payload");
+            Observe(doc.RootElement,target,ordinal);
+        }catch(JsonException){}
+    }
+    // 续读时可直接接收用量解析器的同一行。只在同步调用内使用 JsonElement。
+    internal void Observe(JsonElement r,string? target,long row){
+        try{
+            var p=r.V("payload");
             var kind=r.S("type");
             if(kind=="session_meta"){
-                if(ordinal==0 && p.S("id")==Info.Id)firstOwnRecord=p.N("subagent_history_start_ordinal");
+                if(row==0 && p.S("id")==Info.Id)firstOwnRecord=p.N("subagent_history_start_ordinal");
                 Text(2,p.V("base_instructions").S("text"));baseline=counts[2];return;
             }
             if(skipUntil!=default){
@@ -82,10 +88,10 @@ sealed class ContextIndex(Meta meta)
                 case "response_item":Item(p);break;
                 case "token_usage_record":
                     // 继承的正文仍占上下文，继承的用量记录不能作为本轮分类的截止位置。
-                    if(ordinal<firstOwnRecord)return;
+                    if(row<firstOwnRecord)return;
                     if(p.S("thread_id")!="" && p.S("thread_id")!=Info.Id)return;
                     string id=p.S("response_id");
-                    if(id=="")id=Call.LocalKey(ordinal);
+                    if(id=="")id=Call.LocalKey(row);
                     if((target==null || id==target) && Result?.Response!=id)
                         Result=new(id,(long[])counts.Clone());
                     break;
@@ -94,10 +100,14 @@ sealed class ContextIndex(Meta meta)
             }
         }catch(Exception e) when(e is JsonException or InvalidOperationException or RegexMatchTimeoutException){}
     }
-    public Composition? Read(Snapshot s,long through){
+    internal void Advance(long offset,long nextRow){Offset=offset;ordinal=nextRow;}
+    internal Composition? Match(Snapshot s)=>Result is {} result && result.Response==s.Latest?.Response &&
+        result.Counts.Sum()>0?result:null;
+    public Composition? Read(Snapshot s,Ledger source){
         if(s.Latest==null)return null;
-        using var file=new FileStream(Info.File,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete,65536);
-        return Read(file,s,through);
+        using var file=new FileStream(Info.File,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete,1);
+        if(!source.MatchesBoundary(file))throw new IOException("会话文件已更换");
+        return Read(file,s,source.Offset);
     }
     internal Composition? Read(Stream file,Snapshot s,long through){
         if(s.Latest is not {} latest)return null;
@@ -105,6 +115,6 @@ sealed class ContextIndex(Meta meta)
         file.Position=Offset;
         // 分类与用量共用同一帧的文件边界。旧轮补写或下一帧的新响应不能覆盖当前分类。
         Offset=Lines.ReadUtf8(file,line=>Consume(line,latest.Response),false,()=>ordinal++,through:through);
-        return Result?.Response==latest.Response && Result.Counts.Sum()>0?Result:null;
+        return Match(s);
     }
 }

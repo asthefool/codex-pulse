@@ -83,6 +83,11 @@ static class DashboardWindow
             window.Closed += (_, _) => { pulse.Stop(); cancel.Cancel(); };
         }
         viewport.SizeChanged += (_, _) => Resize();
+        window.CommandBindings.Add(new CommandBinding(ApplicationCommands.Find,(_,e)=>{
+            e.Handled=true;
+            if(ui.Tab!=3)ui.Navigate(3);
+            if(Panels.Pages(dock!).Body(3) is SessionList sessions)sessions.FocusSearch();
+        }));
         window.KeyDown += (_, e) => { if (e.Key == Key.Escape && !e.Handled) window.Close(); };
         Refresh();
         return window;

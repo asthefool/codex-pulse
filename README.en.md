@@ -78,6 +78,8 @@ Exit the old version before upgrading. If its bar is missing, run `.\CodexPulse.
 | 代理与会话 | Inspect another local session without navigating away from the current chat. |
 | 设置 | Theme, bar layout, hover previews and live estimation. |
 
+**Development build (`main`)** lets you filter the list by main session or subagent. In the standalone window, press `Ctrl+F` to search by session title, project, model, reasoning effort, parent title or session ID. Separate terms with spaces to match all of them, such as `cache Astra`. Press Enter to open the first match, ↓ to navigate results or Esc to clear the search field. Returning from a session restores your filters and scroll position.
+
 | Individual steps | Cost by model and effort |
 | :---: | :---: |
 | ![Steps in a task with multiple agents](assets/calls.png) | ![Totals across matching calls](assets/summary.png) |
