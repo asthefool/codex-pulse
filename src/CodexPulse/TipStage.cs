@@ -87,7 +87,10 @@ sealed class TipStage : Canvas {
     public double Coverage=>tips.Values.Sum(t=>t.Opacity);
     public StatusStrip? Strip {get;set;}
     public double Weight(string key)=>tips.TryGetValue(key,out var tip)?weights.GetValueOrDefault(tip).X:0;
-    public TipStage(){
+    readonly PanelLayout layout;
+    public bool Matches(PanelLayout value)=>Night==Dark && (layout==value || layout.SamePage(value,4));
+    public TipStage(PanelLayout? config=null){
+        layout=config??new();
         Width=560;Height=320;
         shell.RenderTransform=offset;
         surface.Data=mask;pages.Clip=mask;
@@ -105,7 +108,7 @@ sealed class TipStage : Canvas {
     }
     public void Refresh(string key,Snapshot? s,Readout? live,bool warm){
         if(!tips.TryGetValue(key,out var page)){
-            page=new(key){Margin=new Thickness(0),Opacity=0,Background=null};
+            page=new(key,layout){Margin=new Thickness(0),Opacity=0,Background=null};
             page.Effect=null;
             page.CacheMode=new BitmapCache{SnapsToDevicePixels=false};
             page.RenderTransform=new MatrixTransform();

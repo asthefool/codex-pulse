@@ -78,19 +78,18 @@ sealed partial class CallTable
         bool opened=openPicker==picker;
         if(picker.Tag is ValueTuple<string?,bool> state && state==(label,opened))return;
         picker.Tag=(label,opened);
-        string ink=key!=null || opened?Accent:Muted;
-        var text=T(facet==Facet.Model && key!=null?label.Replace("GPT-",""):label,LabelSize,ink);
+        bool active=key!=null || opened;
+        var text=T(facet==Facet.Model && key!=null?label.Replace("GPT-",""):label,LabelSize,active?Accent:Ink,active);
+        text.HorizontalAlignment=HorizontalAlignment.Center;
         var arrow=new System.Windows.Shapes.Path{
             Width=10,Height=7,Data=Geometry.Parse(opened?"M1 5 L5 1 L9 5":"M1 1 L5 5 L9 1"),
-            Stroke=B(ink),StrokeThickness=1.4,StrokeLineJoin=PenLineJoin.Round,
+            Stroke=B(active?Accent:Muted),StrokeThickness=1.4,StrokeLineJoin=PenLineJoin.Round,
             StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round,
             VerticalAlignment=VerticalAlignment.Center,Margin=new(4,0,0,0)};
-        bool active=key!=null || opened;
-        string rest=active?SelectedFill:Surface;
-        var face=Box(Pair(text,arrow),rest,0,9,true);
-        face.BorderBrush=B(active?(Dark?"#385E85":"#C8DFFA"):(Dark?"#40434A":"#DFE3EA"));
-        face.Padding=new(9,0,9,0);
-        face.MouseEnter+=(_,_)=>Motion.Soft(face,active?SelectedHover:Hover);
+        string rest=active?SelectedFill:Hover;
+        var face=Box(Pair(text,arrow),rest,0,15);
+        face.Padding=new(9,0,11,0);
+        face.MouseEnter+=(_,_)=>Motion.Soft(face,active?SelectedHover:Line);
         face.MouseLeave+=(_,_)=>Motion.Soft(face,rest);
         picker.Child=face;
         picker.ToolTip=label;

@@ -45,7 +45,11 @@ static class Host
 class Preferences
 {
     public string Theme { get; set; } = "自动";
-    public List<string> Slots { get; set; } = ["速度", "首字", "上下文"];
+    internal static readonly string[] DefaultSlots = ["速度", "首字", "上下文"];
+    public List<string> Slots { get; set; } = [..DefaultSlots];
+    public PanelLayout Layout { get; set; } = new();
+    public LayoutPreset[] Presets { get; set; } = [];
+    internal const int MaxPresets = 8;
     public bool Preview { get; set; } = true;
     public bool Overlay { get; set; }
     public int ComposerOffset { get; set; }
@@ -60,8 +64,14 @@ class Preferences
     {
         var p = JsonSerializer.Deserialize<Preferences>(json) ?? new();
         if (p.Theme is not ("浅色" or "深色" or "自动")) p.Theme = "自动";
-        p.Slots = (p.Slots ?? []).Where(Panels.Metrics.Contains).Distinct().Take(6).ToList();
-        if (p.Slots.Count == 0) p.Slots = ["速度", "首字", "上下文"];
+        static string[] CleanSlots(IEnumerable<string>? slots) {
+            var valid=(slots??[]).Where(Panels.Metrics.Contains).Distinct().Take(6).ToArray();
+            return valid.Length==0?DefaultSlots:valid;
+        }
+        p.Slots = [..CleanSlots(p.Slots)];
+        p.Layout = PanelLayout.Normalize(p.Layout);
+        p.Presets = (p.Presets??[]).Where(x=>x?.Layout!=null).Take(MaxPresets)
+            .Select(x=>new LayoutPreset(PanelLayout.Normalize(x.Layout),CleanSlots(x.Slots))).ToArray();
         if (p.LastTab < 0 || p.LastTab >= Panels.Tabs.Length) p.LastTab = 0;
         p.ComposerOffset = Math.Clamp(p.ComposerOffset, 0, 16384);
         return p;

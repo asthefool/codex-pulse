@@ -17,16 +17,19 @@ sealed class ContextMeter : Grid
     }
     int selected=-1;
     internal string? Selected=>selected<0?null:items[selected].Name;
-    static string Neutral => Dark?"#3C4048":"#ECEEF1";
+    readonly bool showLegend;
 
-    public ContextMeter(TextBlock remaining)
+    public ContextMeter(TextBlock remaining,bool showLegend=true)
     {
         this.remaining=remaining;
+        this.showLegend=showLegend;
+        WheelScroll.PauseHover(this,()=>Select(-1));
+        WheelScroll.PauseHover(remaining);
         remaining.MouseEnter+=(_,_)=>Select(items.Count-1);
         remaining.MouseLeave+=(_,_)=>Select(-1);
         empty.FontFamily=remaining.FontFamily;
         empty.HorizontalAlignment=HorizontalAlignment.Center;
-        Children.Add(Stack(track,Gap(3),legend));
+        Children.Add(showLegend?Stack(track,Gap(3),legend):track);
         Children.Add(empty);
         MouseLeave+=(_,_)=>Select(-1);
         track.MouseLeave+=(_,_)=>Select(-1);
@@ -53,7 +56,7 @@ sealed class ContextMeter : Grid
         if(index==selected)return;
         int previous=selected;
         selected=index;
-        remaining.Text=index>=0 && index==items.Count-1?freeDetail:freeLabel;
+        UpdateReadout();
         bool animate=IsLoaded && Motion.On;
         void Fade(UIElement target,double to,int duration){
             if((double)target.GetAnimationBaseValue(OpacityProperty)==to)return;
@@ -82,21 +85,29 @@ sealed class ContextMeter : Grid
         }
     }
 
+    void UpdateReadout()
+    {
+        remaining.Text=selected<0?freeLabel:selected==items.Count-1?freeDetail:
+            showLegend?freeLabel:$"{ShortName(items[selected].Name)}  {items[selected].Count:N0}";
+    }
+    static string ShortName(string name)=>name switch{
+        "系统提示词（可见）"=>"系统提示词","其他 / 无法归类"=>"其他",_=>name
+    };
+
     Part Add(string name,string color)
     {
         int i=items.Count;
         bool free=name=="剩余可用";
         track.ColumnDefinitions.Add(new());
-        var band=new Border{Background=B(free?Neutral:color),CornerRadius=new(2),Height=7,
+        var band=new Border{Background=B(free?Line:color),CornerRadius=new(2),Height=6,
             VerticalAlignment=VerticalAlignment.Center,RenderTransformOrigin=new(0,.5),
             RenderTransform=new TransformGroup{Children={new ScaleTransform(),new TranslateTransform()}},
             IsHitTestVisible=false};
         Grid.SetColumn(band,i);
         track.Children.Add(band);
-        if(free)return new(name,band,null,null,null);
+        if(free || !showLegend)return new(name,band,null,null,null);
         var mark=new Border{Background=band.Background,CornerRadius=new(1.6),Width=7,Height=7};
-        var label=T(name switch{"系统提示词（可见）"=>"系统提示词","其他 / 无法归类"=>"其他",_=>name},12.5,
-            Dark?"#D5D5DB":"#41414B");
+        var label=T(ShortName(name),12,Muted);
         var value=T("",13,Ink,true);
         var ratio=T("",12,Muted);ratio.Opacity=0;
         value.TextAlignment=ratio.TextAlignment=TextAlignment.Right;
@@ -174,12 +185,12 @@ sealed class ContextMeter : Grid
             track.ColumnDefinitions[i].Width=new GridLength(count,GridUnitType.Star);
             p.Band.Margin=new(i==0 || count<window/230d?0:1,0,0,0);
             double pct=count*100d/window;
-            if(p.Cell==null){
+            if(i==items.Count-1){
                 freeLabel="剩余 "+K(count);
                 freeDetail=$"剩余 {count:N0}  {P(pct)}";
-                remaining.Text=selected==i?freeDetail:freeLabel;
                 continue;
             }
+            if(p.Cell==null)continue;
             p.Value!.Text=selected==i?$"{count:N0}":K(count);
             p.Ratio!.Text=pct is >0 and <.1?"<0.1%":P(pct);
             string help=p.Name switch{"系统提示词（可见）"=>"可见的系统与开发者指令","其他 / 无法归类"=>"图片、加密内容及未归类差额",_=>p.Name};
@@ -187,6 +198,8 @@ sealed class ContextMeter : Grid
             System.Windows.Automation.AutomationProperties.SetHelpText(p.Cell,description);
             if(help!=p.Name)p.Cell.ToolTip=help;
         }
-        track.ToolTip=$"输入 {u.Input:N0}   已缓存 {u.Cached:N0}   未缓存 {u.Input-u.Cached:N0}\n缓存命中 {P(u.Hit)}   输出 {u.Output:N0}   其中推理 {u.Thought:N0}";
+        UpdateReadout();
+        var cache=u.CacheKnown?$"已缓存 {u.Cached:N0}   未缓存 {u.Input-u.Cached:N0}":"缓存未记录";
+        track.ToolTip=$"输入 {u.Input:N0}   {cache}\n缓存命中 {P(u.Hit)}   输出 {u.Output:N0}   其中推理 {u.Reasoning?.ToString("N0")??"—"}";
     }
 }

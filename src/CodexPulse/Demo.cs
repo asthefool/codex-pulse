@@ -1,6 +1,7 @@
 using static CodexPulse.UI;
 using System.Windows.Automation;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 
 namespace CodexPulse;
 
@@ -75,18 +76,94 @@ static class Demo
         };
     }
 
+    static IEnumerable<DependencyObject> Elements(DependencyObject root)
+    {
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            yield return child;
+            foreach (var item in Elements(child)) yield return item;
+        }
+    }
+
+    static void Click(FrameworkElement dashboard, string label)
+    {
+        var button = Elements(dashboard).OfType<Border>().First(b =>
+            AutomationProperties.GetName(b)==label && b.ActualWidth>0 && b.IsHitTestVisible);
+        button.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left) {
+            RoutedEvent=UIElement.MouseLeftButtonUpEvent
+        });
+    }
+
+    // Measure/Arrange 不会触发 Loaded。用同一个离屏透明窗口检查真正挂载后的文字和页面缓存。
+    internal static void LoadedPages(Frame sample, Action<string,Border,Border> inspect)
+    {
+        var window = new Window {
+            Left=-16000, Top=-16000, Width=Panels.Width, Height=Panels.Height,
+            WindowStyle=WindowStyle.None, AllowsTransparency=true, ShowInTaskbar=false, ShowActivated=false
+        };
+        var app = Application.Current;
+        var shutdown = app.ShutdownMode;
+        bool previous = Dark;
+        app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+        try
+        {
+            Dark=false;
+            window.Show();
+            string[] names = ["overview","steps","usage","sessions","settings"];
+            for (int tab=0; tab<names.Length; tab++)
+            {
+                var ui = new Panels(new(), () => { }, () => { }) { Tab=tab };
+                var dashboard = ui.Dashboard(sample);
+                var paper = new Border { Child=Motion.Frame(dashboard), Background=B(Bg), UseLayoutRounding=true, SnapsToDevicePixels=true };
+                System.Windows.Documents.TextElement.SetFontFamily(paper, Program.Font);
+                window.Content=paper;
+                void Inspect(string name)
+                {
+                    window.Dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+                    var page=Panels.Pages(dashboard).Current;
+                    if (!page.IsLoaded || !page.IsVisible || page.ActualWidth<=0 || page.ActualHeight<=0)
+                        throw new InvalidOperationException($"离屏面板未加载 · {name}");
+                    inspect(name,paper,page);
+                }
+                Inspect(names[tab]);
+                if (tab!=1) continue;
+                Click(dashboard,"按轮查看");
+                if (Motion.On)
+                {
+                    // 让分段控件的滑块完成位移，保持调度器处理渲染事件。
+                    var frame = new DispatcherFrame();
+                    var timer = new DispatcherTimer(TimeSpan.FromMilliseconds(300), DispatcherPriority.ApplicationIdle,
+                        (_,_) => frame.Continue=false, window.Dispatcher);
+                    Dispatcher.PushFrame(frame);
+                    timer.Stop();
+                }
+                Inspect("rounds");
+            }
+        }
+        finally
+        {
+            window.Close();
+            app.ShutdownMode=shutdown;
+            Dark=previous;
+        }
+    }
+
     // 公开截图一律从离线演示生成，沿用真实交互控件和 DPI 布局。
     internal static void RenderScreenshots(Frame sample, string dir)
     {
-        static IEnumerable<DependencyObject> Elements(DependencyObject root)
+        void Save(string name, Border paper)
         {
-            for (int i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
-            {
-                var child = VisualTreeHelper.GetChild(root, i);
-                yield return child;
-                foreach (var item in Elements(child)) yield return item;
-            }
+            var dpi=VisualTreeHelper.GetDpi(paper);
+            var image = new RenderTargetBitmap((int)Math.Round(paper.ActualWidth*dpi.DpiScaleX),
+                (int)Math.Round(paper.ActualHeight*dpi.DpiScaleY),dpi.PixelsPerInchX,dpi.PixelsPerInchY,PixelFormats.Pbgra32);
+            image.Render(paper);
+            var encoder = new PngBitmapEncoder();
+            encoder.Frames.Add(BitmapFrame.Create(image));
+            using var output = File.Create(Path.Combine(dir,name+".png"));
+            encoder.Save(output);
         }
+        LoadedPages(sample,(name,paper,_)=>Save("loaded-"+name,paper));
         void Draw(string name, bool dark, int tab, Frame data, params string[] clicks)
         {
             Dark = dark;
@@ -107,19 +184,10 @@ static class Demo
             Layout();
             foreach (string label in clicks)
             {
-                var button = Elements(dashboard).OfType<Border>().First(b =>
-                    AutomationProperties.GetName(b)==label && b.ActualWidth>0 && b.IsHitTestVisible);
-                button.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left) {
-                    RoutedEvent=UIElement.MouseLeftButtonUpEvent
-                });
+                Click(dashboard,label);
                 Layout();
             }
-            var image = new RenderTargetBitmap((int)(size.Width*scale),(int)(size.Height*scale),120,120,PixelFormats.Pbgra32);
-            image.Render(paper);
-            var encoder = new PngBitmapEncoder();
-            encoder.Frames.Add(BitmapFrame.Create(image));
-            using var output = File.Create(Path.Combine(dir,name+".png"));
-            encoder.Save(output);
+            Save(name,paper);
         }
         Draw("overview",false,0,sample);
         Draw("calls",false,1,sample,"主 第 52 步");
@@ -128,6 +196,12 @@ static class Demo
         Draw("usage-demo",true,2,sample);
         Draw("without-timing",false,1,sample with { Timings=null });
         Draw("settings",false,4,sample);
+        Draw("structure",false,4,sample,"结构");
+        Draw("structure-dark",true,4,sample,"结构","编辑调用明细");
+        Draw("structure-usage",false,4,sample,"结构","编辑用量统计");
+        Draw("structure-metrics",true,4,sample,"结构","添加会话用量","6 栏");
+        Draw("structure-strip",false,4,sample,"结构","编辑状态栏");
+        Draw("presets",false,4,sample,"布局预设");
         Draw("sessions",true,3,sample);
     }
 }

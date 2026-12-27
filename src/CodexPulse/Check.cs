@@ -4,6 +4,13 @@ namespace CodexPulse;
 static class Check
 {
     static void Require(bool ok, string name) { if (!ok) throw new InvalidOperationException("验证失败 · " + name); }
+    static IEnumerable<DependencyObject> Elements(DependencyObject root){
+        for(int i=0;i<VisualTreeHelper.GetChildrenCount(root);i++){
+            var child=VisualTreeHelper.GetChild(root,i);
+            yield return child;
+            foreach(var item in Elements(child))yield return item;
+        }
+    }
     static void UsageRegression()
     {
         var day = new DateTime(2026, 1, 1);
@@ -49,6 +56,77 @@ static class Check
         var costBins=UsageBucket.Build([regular,sol,calls[0]],day,1,day.AddHours(3));
         Require(costBins[2].Cost==mixed && costBins[2].Models.Sum(m=>m.Fresh+m.Cached+m.Output)==
             costBins[2].Tokens.Total,"时段价格和模型分段同源");
+        var previous=sol with{At=day.AddMinutes(-1),Response="past"};
+        var later=regular with{At=day.AddHours(3.5),Response="later"};
+        var childCall=regular with{Response="child-call",U=unknown,Effort="high"};
+        var main=new Snapshot(new("main","","主","项目","",""),[previous,regular,later],
+            [new("test",day.AddHours(2),4000,0,0,400,2)],[],regular.U,0,null,null,null,0,day,0,[]);
+        var child=main with{Info=new("child","","子","项目","main",""),Calls=[regular with{Turn="prior"},childCall],
+            Turns=[new("test",day.AddHours(2),2000,900,0,100,1)]};
+        var family=new Frame("main",[main,child],2,"");
+        var clock=day.AddHours(3);
+        var report=new UsageReport(family,1,clock);
+        Require(report.Count==2 && report.Cost==UsageCost.Sum([regular,childCall]) &&
+            report.Cost.Missing==1 && report.Tokens.Hit<0 && report.Tokens.Body==null &&
+            report.Buckets[2].Cost==report.Cost && report.Hours[0].Sum()==report.Tokens.Total &&
+            report.Peak==report.Tokens.Total && report.Ranks.All(set=>set.Sum(x=>x.Calls)==2 &&
+                set.Sum(x=>x.Tokens)==report.Tokens.Total && set.Sum(x=>x.Cost.Usd)==report.Cost.Usd &&
+                set.Sum(x=>x.Cost.Missing)==1),"统计继承去重、缺失值和四种排行守恒");
+        Require(report.Models is [{Profile.Effort:"high",Speed:50,Median:900,Count:1}],
+            "跨日多模型轮次排除，主子会话同名轮次不串用");
+        Require(report.Matches(family with{All=[main with{Messages=[new(1,2,3)]},child]},1,clock) &&
+            !report.Expired(clock) && report.Expired(clock.AddHours(1)) && report.Expired(clock.AddDays(1)) &&
+            !report.Matches(family,7,clock) && !report.Matches(family,1,later.At) &&
+            !report.Matches(family with{All=[main,child with{Turns=[]}]},1,clock) &&
+            !report.Matches(family with{All=[main with{Calls=[regular]},child]},1,clock) &&
+            !report.Matches(family with{MissingFiles=1},1,clock),"正文不重算汇总，跨时段、晚到记录与索引变化要刷新");
+        var week=new UsageReport(family,7,later.At);
+        Require(week.Count==4 && week.Hours[5][23]==previous.U.Total && week.Buckets.Sum(b=>b.Count)==4 &&
+            week.Cost==UsageCost.Sum([previous,regular,later,childCall]),"跨年用量按本地日期入桶，未来记录到点后可见");
+        TipMotionRegression();
+        var longModel=calls[0] with{Model="gpt-example-very-long-model-name-2026-12",Effort="persistent"};
+        var dense=UsageBucket.Build([longModel,calls[1],calls[2]],day,1,day.AddHours(3));
+        foreach(var size in new[]{new Size(470,390),new Size(470,320)}){
+            var sample=new UsageTrend(dense,true,null,false){VerticalAlignment=VerticalAlignment.Bottom};
+            var panel=new Grid{Children={sample,sample.Details}};
+            panel.Measure(size);panel.Arrange(new Rect(size));panel.UpdateLayout();
+            sample.Chart.InspectPoint(new Point(sample.Chart.SampleX(2),80));
+            panel.UpdateLayout();
+            var level=Elements(sample.Details).OfType<TextBlock>().Single(e=>e.Text==" (持续)");
+            Require(level.ActualWidth>0 && level.ActualWidth>=level.DesiredSize.Width-.01 &&
+                level.TranslatePoint(new Point(level.ActualWidth,level.ActualHeight),panel).X<=size.Width,
+                "趋势浮卡保留长模型名后的思考档位 "+size);
+            sample.Chart.InspectAt(-1);
+        }
+        // 图表停在视口上部，空时段蓝点在零线，浮卡仍应在整个行程内随鼠标移动。
+        foreach(double height in new[]{496d,322d}){
+            var trend=new UsageTrend(dense,true,null,false){VerticalAlignment=VerticalAlignment.Top};
+            var panel=new Grid{Children={trend,trend.Details}};
+            var size=new Size(470,height);
+            panel.Measure(size);panel.Arrange(new Rect(size));panel.UpdateLayout();
+            var chart=trend.Chart;
+            var card=(Border)trend.Details.Children[0];
+            double Top(double x,double y){
+                chart.InspectPoint(new Point(x,y));
+                panel.UpdateLayout();
+                var pos=card.TranslatePoint(new Point(),chart);
+                var bounds=trend.CardBounds;
+                Require(bounds.Height>0 && pos.Y+chart.TranslatePoint(new Point(),panel).Y+bounds.Height<=height &&
+                    !bounds.Contains(chart.TranslatePoint(chart.MarkerAt(x),card)) &&
+                    !bounds.Contains(chart.TranslatePoint(new Point(x,y),card)),"上部趋势图浮卡避让指针、蓝点和下边界");
+                return pos.Y;
+            }
+            double x=chart.SampleX(1),start=Top(x,20),last=start;
+            for(int y=30;y<=110;y+=10){
+                double current=Top(x,y);
+                Require(current>last+1,"图表在视口上部时空时段跟随纵向移动");
+                last=current;
+            }
+            Require(last-start>25 && Math.Abs(Top(x,20)-start)<.01,"浮卡沿同一路径折返");
+            foreach(int i in new[]{1,2,1,2,3})
+                Require(Top(chart.SampleX(i),60)>chart.ActualHeight+24,"上部图表跨高峰不翻边或遮挡横轴");
+            trend.Chart.InspectAt(-1);
+        }
         foreach (var data in new[]{ bins, weekly, UsageBucket.Build([],day,1,day) })
         {
             var trend=new UsageTrend(data,data!=weekly,null,false);
@@ -68,7 +146,113 @@ static class Check
             }
             trend.Chart.InspectAt(-1);
             Require(trend.Selected==-1 && card.Visibility==Visibility.Hidden,"移出后收起明细");
+            var chart=trend.Chart;
+            double left=chart.SampleX(0),step=chart.SampleX(1)-left;
+            if(data.Length==1){
+                chart.InspectAt(10);
+                Require(trend.Selected==0 && trend.MarkerX==left,"今天只有一个时段时固定到唯一采样点");
+                chart.InspectAt(-1);
+                continue;
+            }
+            double BottomAt(double y){
+                chart.InspectPoint(new Point(left,y));
+                host.UpdateLayout();
+                return card.TranslatePoint(new Point(0,card.ActualHeight),host).Y;
+            }
+            Require(BottomAt(110)-BottomAt(20)>30 && trend.Selected==0,
+                "同一空时段内纵向移动时，浮卡跟随指针");
+            foreach(double sample in new[]{.1,.4,.6,1.8,2.4,1.2,.1}){
+                double x=left+sample*step;
+                chart.InspectPoint(new Point(x,chart.ActualHeight*.62));
+                host.UpdateLayout();
+                Require(trend.Selected==(int)Math.Round(sample) && Math.Abs(trend.MarkerX-x)<.001,
+                    "时段读数吸附最近样本，蓝点连续跟随鼠标和折返");
+                var marker=chart.TranslatePoint(chart.MarkerAt(x),card);
+                Require(!new Rect(card.RenderSize).Contains(marker),"浮卡不遮住蓝点");
+            }
+            chart.InspectAt(-1);
         }
+        ReportViewport();
+    }
+
+    static void TipMotionRegression()
+    {
+        var sweep=new UsageTrend.Sweep(0);
+        Require(sweep.Passing(20,.01),"快扫先显示摘要");
+        sweep.Changed();
+        Require(sweep.Passing(0,.01) && !sweep.Passing(0,.09),"扫动折返后停留自动展开");
+        var slow=new UsageTrend.Spring();
+        slow.Reset(54);
+        var fast=slow;
+        for(int i=0;i<3;i++)slow.Move(172,49,1d/60);
+        for(int i=0;i<6;i++)fast.Move(172,49,1d/120);
+        Require(Math.Abs(slow.Value-fast.Value)<.01 && slow.Value is >54 and <172,
+            "浮卡展开在不同刷新率下按相同时间推进");
+        double turning=fast.Value;
+        fast.Move(54,57,.001);
+        Require(fast.Value>turning && fast.Value-turning<2,"浮卡反向时延续当前速度");
+        for(int i=0;i<40;i++){
+            fast.Move(54,57,1d/120);
+            Require(fast.Value is >=54 and <=172,"折返时高度不越界");
+        }
+        Require(fast.Value==54 && fast.Velocity==0,"浮卡停稳后结束动画");
+    }
+
+    static void ReportViewport()
+    {
+        var frame=Demo.Create();
+        bool original=UI.Dark;
+        foreach(bool dark in new[]{false,true})
+        foreach(double scale in new[]{1d,1.25,1.5,2}){
+            UI.Dark=dark;
+            var ui=new Panels(new(),()=>{},()=>{}){Tab=2,Days=30};
+            var dashboard=ui.Dashboard(frame);
+            var root=new Border{Child=Motion.Frame(dashboard),UseLayoutRounding=true,SnapsToDevicePixels=true};
+            VisualTreeHelper.SetRootDpi(root,new DpiScale(scale,scale));
+            var viewer=Panels.Viewer(dashboard);
+            var chart=ui.HistoryChart!;
+            DependencyObject? node=chart;
+            while(node!=null && node is not UsageTrend)node=VisualTreeHelper.GetParent(node);
+            var trend=node as UsageTrend??throw new InvalidOperationException("统计页缺少趋势图");
+            var card=(Border)trend.Details.Children[0];
+            foreach(var size in new[]{Panels.DashboardSize(1200,800),Panels.DashboardSize(604,444)}){
+                root.Measure(size);root.Arrange(new Rect(size));root.UpdateLayout();
+                viewer.ScrollToVerticalOffset(156.25);root.UpdateLayout();
+                double y=((FrameworkElement)viewer.Content).TranslatePoint(new Point(),viewer).Y;
+                Require(Math.Abs(y+156.25)<.01,"统计内容平移保留小数 "+scale+" "+size);
+                double CardLeft(double x){
+                    chart.InspectPoint(new Point(x,chart.ActualHeight*.6));
+                    root.UpdateLayout();
+                    return card.TranslatePoint(new Point(),viewer).X;
+                }
+                double center=chart.ActualWidth/2;
+                Require(Math.Abs(CardLeft(center-4)-CardLeft(center+4))<=9,
+                    "统计浮卡经过图表中线时不横跳 "+scale+" "+size);
+                foreach(int i in new[]{0,14,15,29,0,29}){
+                    var mouse=new Point(chart.SampleX(i),chart.ActualHeight*.55);
+                    chart.InspectPoint(mouse);root.UpdateLayout();
+                    var start=card.TranslatePoint(new Point(),viewer);
+                    var end=card.TranslatePoint(new Point(card.ActualWidth,card.ActualHeight),viewer);
+                    var bounds=new Rect(card.RenderSize);
+                    Require(start.Y>=0 && end.Y<=viewer.ViewportHeight+1 && start.X>=0 && end.X<=viewer.ViewportWidth+1 &&
+                        !bounds.Contains(chart.TranslatePoint(mouse,card)) &&
+                        !bounds.Contains(chart.TranslatePoint(chart.MarkerAt(mouse.X),card)),
+                        "统计浮卡完整显示并避让指针和蓝点 "+scale+" "+size+" "+start+" "+end);
+                }
+                var bar=(System.Windows.Controls.Primitives.ScrollBar)viewer.Template.FindName("PART_VerticalScrollBar",viewer);
+                var thumb=((System.Windows.Controls.Primitives.Track)bar.Template.FindName("PART_Track",bar)).Thumb;
+                var at=thumb.TranslatePoint(new Point(thumb.ActualWidth*.5,thumb.ActualHeight*.5),root);
+                Require(VisualTreeHelper.HitTest(root,at)?.VisualHit is {} hit && thumb.IsAncestorOf(hit),"统计滚动条命中");
+                var image=new System.Windows.Media.Imaging.RenderTargetBitmap((int)Math.Ceiling(size.Width*scale),
+                    (int)Math.Ceiling(size.Height*scale),96*scale,96*scale,PixelFormats.Pbgra32);
+                image.Render(root);
+                chart.InspectAt(-1);
+                viewer.ScrollToBottom();root.UpdateLayout();
+                Require(viewer.ScrollableHeight>500 && Math.Abs(viewer.VerticalOffset-viewer.ScrollableHeight)<.01,
+                    "30 天热力图和模型表现能滚到底");
+            }
+        }
+        UI.Dark=original;
     }
 
     static void OverviewRegression()
@@ -127,13 +311,21 @@ static class Check
 
     static void CheckCallViewport(Frame data)
     {
+        var current=data.Current!;
+        var longCall=current.Latest! with{Model="gpt-example-very-long-model-name-2026-12",Effort="persistent"};
+        data=data with{All=[current with{Calls=[..current.Calls[..^1],longCall]}]};
+        bool theme=UI.Dark;
+        foreach(bool dark in new[]{false,true})
         foreach(double scale in new[]{1d,1.25,1.5,2}){
+            UI.Dark=dark;
             var panel=new Panels(new(),()=>{},()=>{}){Tab=1};
             var dashboard=panel.Dashboard(data);
             var root=new Border{Child=Motion.Frame(dashboard),UseLayoutRounding=true,SnapsToDevicePixels=true};
             VisualTreeHelper.SetRootDpi(root,new DpiScale(scale,scale));
             var scroll=Panels.Viewer(dashboard);
-            foreach(var size in new[]{Panels.DashboardSize(1200,800),Panels.DashboardSize(604,444),Panels.DashboardSize(680,652)}){
+            var normal=Panels.DashboardSize(1200,800);
+            Require(normal==new Size(644,616),"常规窗口采用紧凑尺寸");
+            foreach(var size in new[]{normal,Panels.DashboardSize(604,444),normal}){
                 root.Measure(size);root.Arrange(new Rect(size));root.UpdateLayout();
                 var rows=((CallTable)Panels.Pages(dashboard).Body(1)!).Rows.Children.Cast<FrameworkElement>();
                 double Bottom(FrameworkElement row)=>row.TranslatePoint(new Point(0,row.ActualHeight),scroll).Y;
@@ -146,8 +338,23 @@ static class Check
                 var point=thumb.TranslatePoint(new Point(thumb.ActualWidth/2,thumb.ActualHeight/2),root);
                 Require(VisualTreeHelper.HitTest(root,point)?.VisualHit is {} hit && thumb.IsAncestorOf(hit),
                     "调整面板后滚动条可拖动 "+scale+" "+size);
+                var grid=(Grid)((Border)visible[0]).Child;
+                var number=grid.Children.OfType<CallTable.NumberCell>().First(c=>c.Visibility==Visibility.Visible);
+                var center=number.TranslatePoint(new Point(number.ActualWidth*.5,number.ActualHeight*.5),root);
+                Require(number.Text.Length>0 && number.ToolTip!=null && VisualTreeHelper.HitTest(root,center)?.VisualHit==number,
+                    "缩放后数字列可命中提示 "+scale+" "+size);
+                var identity=(Viewbox)grid.Children.Cast<UIElement>().Single(c=>Grid.GetColumn(c)==2);
+                var model=(Grid)((Border)identity.Child).Child;
+                var level=(TextBlock)((Border)model.Children[1]).Child;
+                Require(level.Text==UI.Level("persistent") && level.ActualWidth>0 &&
+                    level.TranslatePoint(new Point(level.ActualWidth,0),grid).X<=identity.TranslatePoint(new Point(identity.ActualWidth,0),grid).X+1,
+                    "长模型名保留思考档位 "+scale+" "+size);
+                var image=new System.Windows.Media.Imaging.RenderTargetBitmap((int)Math.Ceiling(size.Width*scale),
+                    (int)Math.Ceiling(size.Height*scale),96*scale,96*scale,PixelFormats.Pbgra32);
+                image.Render(root);
             }
         }
+        UI.Dark=theme;
     }
 
     static void TimingRegression()
@@ -177,6 +384,10 @@ static class Check
             new StepTiming(10,1).Speed(0)==null,"缺失首字、无正文和时间倒挂不产生伪速度");
         var open=s with{Turns=[],Started=at.AddSeconds(-20)};
         Require(new CallIndex(open,frame).Steps[2] is {Running:true,Speed:50},"即使整轮未结束也展示已完成步骤的速度");
+        var index=new CallIndex(s,frame);
+        Require(index.Matches(s with{Last=at.AddSeconds(1),Tools=500},frame) &&
+            !index.Matches(open,frame) && !index.Matches(s with{Calls=[second,first,other]},frame) &&
+            !index.Matches(s,frame with{Timings=null}),"无关进度复用索引，忙闲、同长度更正和计时变化必须重建");
         var missing=new RequestTimings(Path.Combine(AppContext.BaseDirectory,"missing-"+Guid.NewGuid()+".db"));
         Require(missing.Read([s]).Count==0,"没有计时库时继续显示用量");
     }
@@ -240,13 +451,6 @@ static class Check
         }).ToArray()};
         Layout();
         table=(CallTable)Panels.Pages(dashboard).Body(1)!;
-        static IEnumerable<DependencyObject> Elements(DependencyObject root){
-            for(int i=0;i<VisualTreeHelper.GetChildrenCount(root);i++){
-                var child=VisualTreeHelper.GetChild(root,i);
-                yield return child;
-                foreach(var item in Elements(child))yield return item;
-            }
-        }
         Border Find(string name)=>Elements(table).OfType<Border>().Single(b=>b.IsHitTestVisible &&
             b.RenderSize.Width>0 && System.Windows.Automation.AutomationProperties.GetName(b)==name &&
             !Hidden(b));
@@ -268,7 +472,7 @@ static class Check
                 {RoutedEvent=UIElement.MouseLeftButtonUpEvent});
             root.UpdateLayout();
         }
-        string[] Readings()=>Elements(Find("主 第 66 步")).OfType<TextBlock>().Select(t=>t.Text).ToArray();
+        string[] Readings()=>Elements(Find("主 第 66 步")).OfType<CallTable.NumberCell>().Select(t=>t.Text).ToArray();
         Require(!table.TimedColumns && Readings().Count(t=>t=="—")==2,"整项任务没有计时时收起首字和速度");
         timings=new(){{"r65",new("other","other","gpt-6.2-sol",100,12,3770,3270)}};
         Layout();
@@ -279,6 +483,13 @@ static class Check
         Require(table.TimedColumns && Readings().Count(t=>t=="—")==2,"混合历史仍保留计时列且没有上一条的残留值");
         CheckFooter(s.Calls);
         Click("下一页");CheckFooter(s.Calls);
+        Require(panel.Page==1 && table.Inspected?.Response=="r35","翻页选中下一页首条");
+        Click("下一页");
+        Require(panel.Page==2 && table.VisibleCount==6 && table.Inspected?.Response=="r5" &&
+            !Find("下一页").IsEnabled,"尾页不残留上一页记录");
+        Click("上一页");Click("上一页");
+        Require(panel.Page==0 && table.Inspected?.Response=="r65" && !Find("上一页").IsEnabled,"连续返回首页");
+        Click("下一页");
         Click("思考等级筛选，全部等级");Click("High");
         CheckFooter(s.Calls.Where(c=>c.Effort=="high"));
         Require(panel.Page==0 && table.VisibleCount==30 && table.Inspected?.Response=="r61","仅选档位，先筛选再分页");
@@ -331,6 +542,32 @@ static class Check
         Require(table.ExpandedSteps==34,"长轮剩余步骤完整");
         Click("主 第 34 步");
         Require(table.DetailsOpen,"轮内查看精确用量");
+        var firstLine=Find("主 第 34 步");
+        var viewport=table.Viewer;
+        viewport.ScrollToVerticalOffset(280);root.UpdateLayout();
+        var reading=Find("主 第 25 步");
+        double Position()=>reading.TranslatePoint(new Point(),viewport).Y;
+        double before=Position();
+        Require(before>0 && before<viewport.ViewportHeight && reading.Child!=null,"长轮滚动后实际内容可见");
+        family[2]=sub with{Calls=[..sub.Calls,Entry(60) with{Response="agent-new",Turn="same"}]};
+        Layout();root.UpdateLayout();
+        Require(firstLine==Find("主 第 34 步") && table.DetailsOpen && Math.Abs(Position()-before)<1 &&
+            table.ExpandedSteps==34 && table.Pending==1,"其他代理更新不重建长轮或挤走当前读到的步骤");
+        var oldTimings=timings;
+        timings=new(){{"r33",new("other","other","gpt-6.3-astra",100,12,4567,1250)}};
+        Layout();
+        Require(table.DetailsOpen && firstLine==Find("主 第 34 步") &&
+            Elements(firstLine).OfType<CallTable.NumberCell>().Any(t=>t.Text==$"{1.25:0.00}s") &&
+            Elements(table).OfType<TextBlock>().Any(t=>t.Text==$"本步耗时  {4.57:0.00}s"),"保留展开区时晚到计时刷新行和固定详情");
+        var oldRoot=s;
+        s=s with{Calls=[..s.Calls,Entry(61) with{Turn="same",Effort="high"}]};
+        Layout();root.UpdateLayout();
+        Require(table.DetailsOpen && table.ExpandedSteps==35 && firstLine==Find("主 第 34 步") &&
+            reading==Find("主 第 25 步") && Math.Abs(Position()-before)<1,"同轮追加保留固定详情、阅读位置和原行");
+        viewport.ScrollToBottom();root.UpdateLayout();
+        Require(Find("主 第 1 步").Child is {Visibility:Visibility.Visible},"展开轮滚动到底时末步已绘制");
+        s=oldRoot;family[2]=sub;timings=oldTimings;
+        Layout();
         Click("总汇总");
         Require(table.SummaryTotals is {Count:36,Thought:2570,Body:11838} totals &&
             totals.Cost==UsageCost.Sum(all) && totals.Cost.Missing==1 &&
@@ -346,6 +583,57 @@ static class Check
         Require(table.ExpandedSteps==1,"轮内只展示符合叠加条件的步骤");
         Click("总汇总");
         Require(table.SummaryTotals?.Cost==UsageCost.Sum(sub.Calls),"跨轮与汇总使用同一筛选口径");
+        panel.Page=0;
+        panel.Dashboard(Data(),false,dashboard,reopening:true);root.UpdateLayout();
+        Require(table==Panels.Pages(dashboard).Body(1) && table.Inspected?.Response=="r50" && table.VisibleCount==30 &&
+            !table.DetailsOpen && table.Pending==0 && table.Viewer.VerticalOffset==0,"重开明细复用界面但清空临时筛选");
+        family=[];
+        s=s with{Calls=Enumerable.Range(0,65).Select(i=>Entry(i) with{Turn=$"turn{i}"}).ToArray()};
+        Layout();Click("按轮查看");Click("下一页");Click("主 第 35 轮");Click("主 第 35 步");
+        var oldStep=Find("主 第 35 步");
+        s=s with{Calls=[..s.Calls,Entry(80) with{Turn="turn34"}]};
+        Layout();
+        Require(table.ExpandedSteps==2 && table.DetailsOpen && panel.Page==0 &&
+            Find("主 第 35 步")==oldStep && Find("主 第 66 步").Child!=null,"翻页后的展开轮收到新步骤仍可见");
+        Click("下一页");table.Viewer.ScrollToBottom();root.UpdateLayout();
+        Require(Find("主 第 6 轮").Child is {Visibility:Visibility.Visible},"按轮翻页后滚动到底，显示对应的末轮");
+        Click("下一页");Click("上一页");Click("上一页");
+        Require(Find("主 第 35 轮").Child is {Visibility:Visibility.Visible} && table.Expanded==null &&
+            !table.DetailsOpen,"回到首轮时复用正确的轮次标题并收起旧详情");
+        Click("下一页");
+        table.Viewer.ScrollToBottom();root.UpdateLayout();Click("主 第 6 轮");
+        table.Viewer.ScrollToTop();root.UpdateLayout();
+        s=s with{Calls=[..s.Calls,Entry(81) with{Turn="turn5"}]};
+        Layout();
+        Require(panel.Page==1 && table.Expanded==null && table.Viewer.VerticalOffset==0,
+            "已滚出视口又未固定的旧轮有新步骤时不跳页");
+        // 未满页时补入时间居中的代理，原末行随之下移，展开区不能换成另一个控件。
+        s=oldRoot;
+        family=[Agent("newer",s.Info.Id,Entry(63))];
+        panel.Page=0;Layout();Click("主 第 1 轮");
+        table.Viewer.ScrollToVerticalOffset(300);root.UpdateLayout();
+        reading=Find("主 第 25 步");before=Position();
+        family=[..family,Agent("middle",s.Info.Id,Entry(57))];
+        Layout();root.UpdateLayout();
+        Require(table.ExpandedSteps==30 && reading==Find("主 第 25 步") && Math.Abs(Position()-before)<1,
+            "子代理补入未满页的中间位置时，保留展开末轮和阅读位置");
+        // 另一个标签收起后重开，再进入缓存的明细页也必须回到最新步骤。
+        panel.Tab=4;
+        panel.Dashboard(Data(),false,dashboard,reopening:true);root.UpdateLayout();
+        panel.Tab=1;
+        panel.Dashboard(Data(),true,dashboard);root.UpdateLayout();
+        Require(table==Panels.Pages(dashboard).Body(1) && table.Expanded==null && table.Inspected!=null &&
+            table.Viewer.VerticalOffset==0 && table.Pending==0,"重开其他标签后明细不保留旧展开区");
+        panel.Tab=2;
+        var historyFrame=Data();
+        panel.Dashboard(historyFrame,false,dashboard);root.UpdateLayout();
+        var oldViewer=Panels.Viewer(dashboard);
+        panel.Dashboard(historyFrame,false,dashboard,reopening:true);root.UpdateLayout();
+        Require(Panels.Viewer(dashboard)==oldViewer,"同一份统计快照复用视口");
+        panel.Tab=4;
+        s=s with{Calls=[..s.Calls,Entry(90)]};
+        panel.Dashboard(Data(),false,dashboard,reopening:true);root.UpdateLayout();
+        Require(!Panels.Pages(dashboard).Has(2),"重开时丢弃过期统计，防止下一次切页显示旧读数");
         var isolated=new CallIndex(s with{Calls=[Entry(1) with{Turn=""},Entry(2) with{Turn=""}]},null);
         Require(isolated.Steps.Select(x=>x.RoundKey).Distinct().Count()==2,"缺少轮次标识的记录互不合并");
     }
@@ -377,6 +665,18 @@ static class Check
         Require(opened=="s1" && view.ActiveId=="s0","固定子代理不改变当前聊天");
         frame=frame with{Active="s1",All=all[1..]};Draw();
         Require(view.ActiveId=="s1" && view.Count==14 && !rows.Contains(first),"切换聊天清除旧行");
+        frame=new("s0",Enumerable.Range(0,175).Select(Item).ToArray(),175,"");Draw();
+        Require(rows.Count==174 && rows.Cast<Border>().Count(row=>row.Child!=null)<30,"长列表按视口创建会话内容");
+        view.Viewer.ScrollToBottom();view.UpdateLayout();
+        var last=(Border)rows[173];
+        Require(last.Child is {Visibility:Visibility.Visible} &&
+            System.Windows.Automation.AutomationProperties.GetName(last).StartsWith("会话 174，"),"跳到末尾后显示正确会话");
+        last.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice,Environment.TickCount,MouseButton.Left)
+            {RoutedEvent=UIElement.MouseLeftButtonUpEvent});
+        Require(opened=="s174","滚动后点击末行打开对应会话");
+        view.Viewer.ScrollToTop();view.UpdateLayout();
+        Require(((Border)rows[0]).Child is {Visibility:Visibility.Visible} &&
+            last.Child.Visibility==Visibility.Collapsed,"回到顶部重新显示首行并跳过屏外布局");
         frame=new("",[],0,"");Draw();
         Require(view.ActiveId==null && rows.Count==0,"会话列表空状态");
     }
@@ -426,6 +726,155 @@ static class Check
         }
     }
 
+    static void EditorRegression()
+    {
+        var data=Demo.Create();
+        var prefs=new Preferences();
+        Panels ui=null!;
+        DockPanel? dock=null;
+        void Refresh()=>dock=(DockPanel)ui.Dashboard(data,false,dock);
+        ui=new Panels(prefs,Refresh,()=>{}){Tab=4};
+        Refresh();
+        var root=Motion.Frame(dock!);
+        var size=Panels.DashboardSize(604,444);
+        void Layout(){root.Measure(size);root.Arrange(new Rect(size));root.UpdateLayout();}
+        Layout();
+        var options=ui.Options!;
+        void Click(string name){
+            var button=Elements(options).OfType<Border>().Single(b=>b.IsHitTestVisible && b.ActualWidth>0 &&
+                System.Windows.Automation.AutomationProperties.GetName(b)==name);
+            Require(button.IsEnabled,"布局编辑按钮可用 "+name);
+            button.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice,Environment.TickCount,MouseButton.Left)
+                {RoutedEvent=UIElement.MouseLeftButtonUpEvent});
+            Layout();
+        }
+        Click("结构");Click("添加会话用量");Click("6 栏");Click("前移会话用量");
+        Require(prefs.Layout.Visible("metrics")[3]=="tokens" && prefs.Layout.Span("tokens")==6,
+            "指标卡增补、调宽与移动");
+        Click("下移指标卡");Click("常规");Click("模型");Click("结构");Click("撤销");
+        Require(prefs.Slots.Last()=="模型" && prefs.Layout.Visible("overview")[0]=="metrics",
+            "撤销模块排序不覆盖常规页新选择");
+        Click("编辑调用明细");Click("上移费用");Click("速度，已开启");
+        Click("编辑状态栏");Click("上移模型");Click("布局预设");Click("保存当前布局");
+        var saved=prefs.Presets.Single();
+        Require(saved.Layout.Visible("steps")[^2]=="cost" && !saved.Layout.Shows("steps","speed")
+            && saved.Slots[2]=="模型","明细自选列与状态栏同步存为预设");
+        Click("应用极简聚焦");Click("应用布局 1");
+        Require(saved.Matches(prefs) && prefs.Layout.Span("tokens")==6,"切换预设后还原自定义布局");
+        Click("结构");Click("编辑概览");Click("还原本页");
+        Require(prefs.Layout.SamePage(new(),0) && !prefs.Layout.Shows("steps","speed"),
+            "页面还原保留其他页面的选择");
+    }
+
+    static void LayoutRegression(Frame sample)
+    {
+        var legacy=Preferences.Parse("""{"Slots":["模型","首字"],"LastTab":3}""");
+        Require(legacy.LastTab==3 && legacy.Slots.SequenceEqual(["模型","首字"]) &&
+            legacy.Layout.Visible("metrics").Length==4 && legacy.Presets.Length==0,"旧偏好沿用状态栏和默认面板");
+        var clean=Preferences.Parse("""
+            {"Layout":{"Groups":{"overview":["quota",null,"bad","quota","context"],"unknown":[],
+              "metrics":null,"steps":["speed","ttft"],"sessions":["current"],"sessionFields":[]},
+              "Widths":{"speed":6,"ttft":-1,"bad":4}},"Presets":[null,{"Layout":null}]}
+            """);
+        Require(clean.Layout.Visible("overview").SequenceEqual(["quota","context"]) &&
+            clean.Layout.Shows("steps","input") && clean.Layout.Shows("sessions","list") &&
+            clean.Layout.Visible("sessionFields").Length==0 && clean.Layout.Span("speed")==6 &&
+            clean.Layout.Span("ttft")==3 && clean.Presets.Length==0,"异常布局逐组修复，保留有效次序和可选空组");
+        var saved=PanelLayout.Compact.WithSpan("speed",6);
+        legacy.Layout=saved;
+        legacy.Presets=Enumerable.Repeat(new LayoutPreset(saved,[..legacy.Slots]),Preferences.MaxPresets+1).ToArray();
+        var restored=Preferences.Parse(JsonSerializer.Serialize(legacy));
+        Require(restored.Presets.Length==Preferences.MaxPresets && restored.Presets[0].Matches(restored) &&
+            restored.Layout.Span("speed")==6,"预设、栏宽和状态栏往返保存");
+        restored.Layout=restored.Layout.Reset(0);
+        Require(!restored.Presets[0].Matches(restored) && restored.Presets[0].Layout.Span("speed")==6 &&
+            restored.Layout.Span("speed")==3 && saved.SamePage(restored.Layout,1),"单页重置不改快照或其他页");
+
+        var steps=new CallIndex(sample.Current!,sample).Steps;
+        var top=steps[0];
+        var total=new CallTotals(steps);
+        var round=new CallTotals(steps.Where(x=>x.RoundKey==top.RoundKey));
+        bool original=UI.Dark;
+        foreach(bool dark in new[]{false,true}){
+            UI.Dark=dark;
+            var prefs=new Preferences();
+            var ui=new Panels(prefs,()=>{},()=>{});
+            var dock=(DockPanel)ui.Dashboard(sample);
+            var pages=Panels.Pages(dock);
+            var root=new Border{Child=Motion.Frame(dock),UseLayoutRounding=true};
+            var size=Panels.DashboardSize(604,444);
+            double scale=dark?2:1.25;
+            VisualTreeHelper.SetRootDpi(root,new DpiScale(scale,scale));
+            var bitmap=new System.Windows.Media.Imaging.RenderTargetBitmap((int)(size.Width*scale),
+                (int)(size.Height*scale),96*scale,96*scale,PixelFormats.Pbgra32);
+            UIElement Show(int tab,Frame? data=null){
+                ui.Tab=tab;
+                ui.Dashboard(data??sample,false,dock);
+                root.Measure(size);root.Arrange(new Rect(size));root.UpdateLayout();
+                bitmap.Render(root);
+                return pages.Body(tab)!;
+            }
+            void Click(UIElement target){
+                target.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice,Environment.TickCount,MouseButton.Left)
+                    {RoutedEvent=UIElement.MouseLeftButtonUpEvent});
+                root.UpdateLayout();
+            }
+            // 先缓存全部数据页，再一直复用同一面板，确保修改布局不会继续呈现旧页。
+            for(int tab=0;tab<4;tab++)Show(tab);
+            prefs.Layout=prefs.Layout.With("overview",["quota","context"]);
+            var overview=Show(0);
+            Require(ui.Summary?.QuotaCard is {} quota && ui.Summary.ContextCard is {} context &&
+                quota.TranslatePoint(new Point(),overview).Y<context.TranslatePoint(new Point(),overview).Y &&
+                !Elements(overview).OfType<SpeedTrace>().Any(),"概览按新顺序显示所选模块");
+            prefs.Layout=prefs.Layout.With("overview",["metrics"]).With("metrics",["cost","tokens"]).WithSpan("cost",12);
+            var metrics=Elements(Show(0)).OfType<RollingValue>().ToArray();
+            Require(metrics.Length==2 && metrics[0].TranslatePoint(new Point(),metrics[1]).Y<0 &&
+                Elements(metrics[0]).OfType<TextBlock>().Any(t=>t.Text==UsageCost.ForCall(top.Call).CallDollars) &&
+                Elements(metrics[1]).OfType<TextBlock>().Any(t=>t.Text==UI.K(sample.Current!.Total.Total)),
+                "独立指标卡按栏宽换行，区分最近一步费用和会话总量");
+            var preserved=pages.Body(0);
+            prefs.Layout=prefs.Layout.With("usage",["trend"]);
+            var usage=Show(2);
+            Require(pages.Body(0)==preserved && Elements(usage).OfType<UsageTrend>().Single().ActualWidth>0 &&
+                !Elements(usage).OfType<TextBlock>().Any(t=>t.Text is "每小时用量" or "模型表现" or "总 Token"),
+                "统计仅保留趋势时不重建概览");
+            prefs.Layout=prefs.Layout.With("usage",["heat","totals"]).With("headline",["hit","total"]).With("distribution",[]);
+            var headings=Elements(Show(2)).OfType<TextBlock>().Select(t=>t.Text)
+                .Where(t=>t is "每小时用量" or "总 Token" or "缓存命中率" or "预估费用" or "新输入");
+            Require(ui.HistoryChart==null && headings.SequenceEqual(["每小时用量","缓存命中率","总 Token"]),
+                "统计模块、概况指标分别排序，关闭趋势后不保留旧曲线");
+
+            prefs.Layout=prefs.Layout.With("steps",["cost","speed","input"]).With("rounds",["input","count"])
+                .With("summary",["cost","count"]);
+            var table=(CallTable)Show(1,sample with{Timings=null});
+            string[] Values(UIElement row)=>Elements(row).OfType<CallTable.NumberCell>()
+                .Where(c=>c.Visibility==Visibility.Visible && c.ActualWidth>0)
+                .OrderBy(c=>c.TranslatePoint(new Point(),row).X).Select(c=>c.Text).ToArray();
+            Border Button(string name)=>Elements(table).OfType<Border>().Single(b=>b.ActualWidth>0 &&
+                System.Windows.Automation.AutomationProperties.GetName(b)==name);
+            string cost=UsageCost.ForCall(top.Call).CallDollars,input=UI.K(top.Call.U.Input);
+            Require(Values(table.Rows.Children[0]).SequenceEqual([cost,input]),"自选列中无计时只收起速度");
+            Require(Show(1)==table && Values(table.Rows.Children[0]).SequenceEqual([cost,UI.Rate(top.Speed),input]),
+                "计时补入后按设置位置恢复速度");
+            Click(Button("按轮查看"));
+            Require(Values(Button($"{top.Tag} 第 {top.Round} 轮")).SequenceEqual([UI.K(round.Input),round.Count.ToString()]),
+                "轮次独立列顺序");
+            Click(Button("总汇总"));
+            Require(table.SummaryTotals is {} sum && sum.Count==total.Count && sum.Cost==total.Cost &&
+                Elements(table).OfType<Grid>().Any(g=>g.Children.OfType<Viewbox>().Select(v=>(v.Child as TextBlock)?.Text)
+                    .SequenceEqual(["合计",total.Dollars,total.Count.ToString("N0")])),"汇总按新列顺序显示跨页总量与费用");
+
+            prefs.Layout=prefs.Layout.With("sessions",["list"]).With("sessionFields",[]);
+            var sessions=(SessionList)Show(3);
+            var current=sessions.Rows.Children.OfType<Border>().Single(row=>
+                System.Windows.Automation.AutomationProperties.GetName(row).StartsWith(sample.Current!.Info.Name,StringComparison.Ordinal));
+            Click(current);
+            Require(sessions.ActiveId==null && sessions.Count==sample.All.Length && ui.Pin==sample.Active && ui.Tab==0,
+                "隐藏当前会话卡后仍能从列表选择当前会话");
+        }
+        UI.Dark=original;
+    }
+
     static void WheelRegression()
     {
         var motion=new WheelScroll.Travel();
@@ -444,6 +893,25 @@ static class Check
         Require(motion.At(840,300)==48 && !motion.Moving,"细粒度输入按比例累加");
         motion.Push(900,48,300,480,false);
         Require(motion.At(1100,300)==300 && !motion.Moving,"到底停止");
+        // 等间隔滚动进入稳定段后，每一格交界处不应再有明显速度突变。
+        motion=new();
+        for(int at=0;at<280;at+=40)motion.Push(at,motion.At(at,1000),1000,48,false);
+        double previous=motion.At(279,1000),last=motion.At(280,1000);
+        motion.Push(280,last,1000,48,false);
+        double before=last-previous,after=motion.At(281,1000)-last;
+        Require(before>0 && after>0 && Math.Abs(after-before)<.12 && motion.At(460,1000)==8*48,
+            "连续滚动速度和落点");
+        motion=new(report:true);
+        motion.Push(0,0,182.4,48,false);
+        var start=motion.At(6,182.4);
+        Require(start>0 && start<4,"概览首帧响应且不跳格");
+        for(int i=1;i<=6;i++)motion.Push(i*12,motion.At(i*12,182.4),182.4,48,false);
+        Require(motion.At(300,182.4)==182.4 && !motion.Moving,"统计页连续滚动停在小数边界");
+        motion.Push(301,182.4,182.4,-6,true);
+        double midway=motion.At(312,182.4);
+        motion.Push(312,midway,182.4,1,true);
+        Require(motion.At(318,182.4)>midway && motion.At(351,182.4)==midway+1 && !motion.Moving,
+            "高精度输入反向时不残留前一段惯性");
     }
 
     static void EffortRegression()
@@ -500,6 +968,31 @@ static class Check
         stream.Position=stream.Length;stream.Write(System.Text.Encoding.UTF8.GetBytes(inherited[^4..]+own));
         stream.Position=child.Offset;child.Read(stream);
         Require(child.Freeze().Calls is [{Effort:"low",Response:"new"}],"子代理继承的快照不计为新调用，跨块和追加后序号不漂移");
+        // 跨越读取缓冲区的多字节字符、BOM、CRLF 和末尾半行。
+        var unicode=new Ledger(new("utf8","","","","",""));
+        var line=Line("token_usage_record",new{turn_id="c",model="MODEL",usage,response_id="utf8"}).Replace("MODEL","中文模型");
+        string raw="\uFEFF"+line.Insert(1,new string(' ',65535-3-line.IndexOf('中'))).TrimEnd()+"\r\n";
+        var bytes=System.Text.Encoding.UTF8.GetBytes(raw+"{");
+        using var split=new MemoryStream(bytes);
+        unicode.Read(split);
+        Require(unicode.Offset==bytes.Length-1 && unicode.Freeze().Calls is [{Model:"中文模型",Response:"utf8"}],
+            "UTF-8 模型名跨块读取和半行保留");
+        var initial=child.Freeze();
+        child.Consume(Line("response_item",new{type="message"}));
+        Require(ReferenceEquals(initial,child.Freeze()),"无展示变化时保留快照");
+        void Tool(int start,int end)=>child.Consume(Line("event_msg",new{type="item_completed",
+            item=new{type="CommandExecution"},started_at_ms=start,completed_at_ms=end}));
+        Tool(100,300);
+        var busy=child.Freeze();
+        Tool(250,420);
+        Require(busy.Tools==200 && child.Freeze().Tools==320 && ReferenceEquals(busy.Calls,initial.Calls) &&
+            ReferenceEquals(busy.Turns,initial.Turns),"工具进度只更新区间并集，不复制调用和轮次");
+        child.Consume(Line("event_msg",new{type="task_started",turn_id="c"}));
+        child.Consume(Line("compacted",new{}));
+        var compact=child.Freeze();
+        child.Consume(Line("token_usage_record",new{turn_id="c",thread_id="child",model,usage,response_id="after"}));
+        Require(compact.Tools==0 && compact.Compacts[0].After==0 && child.Freeze().Compacts[0].After==120 &&
+            initial.Calls.Length==1,"新轮清零，压缩后补写不污染先前快照");
     }
 
     static void StartupRegression(Frame sample)
@@ -534,6 +1027,55 @@ static class Check
         Require(!pages.NeedsRefresh(newer,ui.Selected(newer)),"独立窗口切回统计后显示最后一帧");
     }
 
+    static void StripGestureRegression()
+    {
+        foreach(double dpi in new[]{1d,1.25,1.5,2}){
+            int Px(double x)=>(int)Math.Round(x*dpi);
+            var slot=new Slot(Px(80),Px(480),Px(600),Px(800),Px(640),1000,dpi);
+            Child.NativePoint PointAt(double dx,double dy=0)=>new(){X=-800+Px(dx),Y=700+Px(dy)};
+            StripGesture Press(int offset=0)=>new(slot,slot.Right-Px(140)-Px(offset),Px(140),PointAt(0),1000);
+            var tap=Press();
+            tap.Move(PointAt(-4,4),1030);
+            Require(tap.Click(PointAt(-4,4)) && tap.Preview==null && tap.Drop(PointAt(-4,4))==null,
+                $"轻微抖动仍是单击 {dpi}");
+            foreach(var (dx,dy,ms) in new[]{(-55,0,60),(-2,15,350),(-20,20,400)}){
+                var swipe=Press();
+                swipe.Move(PointAt(dx,dy),1000+ms);
+                swipe.Move(PointAt(-55),1600);
+                Require(swipe.Preview==null && !swipe.Click(PointAt(0)) && swipe.Drop(PointAt(-55))==null,
+                    $"快划、纵移或斜划不能变成拖动 {dpi}");
+            }
+            var drag=Press();
+            drag.Move(PointAt(-55,2),1250);
+            Require(drag.Preview==Px(55) && drag.Drop(PointAt(-55))==55 && !drag.Click(PointAt(0)) &&
+                drag.Drop(PointAt(-1))==null && drag.Drop(PointAt(-55,90))==null && drag.Drop(PointAt(-180,90))==null,
+                $"按住横拖，退回或移出则撤销 {dpi}");
+            Require(drag.Matches(slot with{At=2000,HostHeight=slot.HostHeight+1},Px(140)) &&
+                !drag.Matches(slot with{Scale=dpi+.25},Px(140)) && !drag.Matches(slot with{Right=slot.Right-10},Px(140)) &&
+                !drag.Matches(slot,Px(120)),$"忽略采样时间，跨屏和尺寸变化取消拖动 {dpi}");
+            var back=Press(55);
+            back.Move(PointAt(90),1300);
+            Require(back.Preview==0 && back.Drop(PointAt(90))==0,$"向右拖到默认位置 {dpi}");
+            var edge=Press(260);
+            edge.Move(PointAt(-50),1300);
+            Require(edge.Preview==Px(260) && edge.Drop(PointAt(-50))==null && edge.Drop(PointAt(20))==240,
+                $"从可见左边界回拖，不覆盖未移动的偏移 {dpi}");
+        }
+    }
+
+    static void LoadedTextRegression(Frame sample)
+    {
+        var seen=new HashSet<string>();
+        Demo.LoadedPages(sample,(name,paper,page)=>{
+            Require(Elements(page).OfType<TextBlock>().Any(t=>t.IsLoaded && t.IsVisible && t.ActualWidth>0),
+                name+" 正文已加载");
+            var cached=Elements(paper).Prepend(paper).OfType<UIElement>().FirstOrDefault(e=>e.CacheMode is BitmapCache);
+            Require(cached==null,$"{name} 静止时不保留位图缓存 · {cached?.GetType().Name}");
+            seen.Add(name);
+        });
+        Require(seen.SetEquals(["overview","steps","rounds","usage","sessions","settings"]),"已加载五页及按步、按轮视图");
+    }
+
     internal static void Regression()
     {
         var home=Catalog.DataHome(@"D:\sample 桌面\.codex");
@@ -552,6 +1094,7 @@ static class Check
         Require(Preferences.Parse("""{"Slots":null}""").Slots.Count==3,"空白偏好回退到默认值");
         var sample=Demo.Create();
         var simulated=new CallIndex(sample.Current!,sample);
+        LoadedTextRegression(sample);
         Require(sample.All.Length>3 && simulated.Labels.Count==3 && simulated.Steps.Length>30 &&
             simulated.Steps.All(x=>x.Speed>0) && simulated.Steps.GroupBy(x=>x.RoundKey)
                 .Any(g=>g.Select(x=>x.Speed).Distinct().Count()>1),"独立演示包含子代理和单步计时");
@@ -563,6 +1106,8 @@ static class Check
         CallsRegression();
         SessionsRegression();
         SettingsRegression();
+        EditorRegression();
+        LayoutRegression(sample);
         WheelRegression();
         // 不依赖屏幕帧率，核对按下、取消、快速折返时动画结束后的实际落点。
         var move=new TranslateTransform();
@@ -632,11 +1177,21 @@ static class Check
         }
         var bands=MetricTip.Segments(new Usage(80,65,15,6,95),120);
         Require(bands.Select(b=>b.count).SequenceEqual(new long[]{65,15,9,6,0,25}),"上下文分段无重复");
+        StripGestureRegression();
         var bounds=new Rect(725,942,921,123);
         Rect[] row=[new(735,1020,36,35),new(770,1020,88,35),new(1380,1027,21,21),new(1405,1020,141,35),new(1555,1020,36,35),new(1600,1020,36,35)];
         var slot=Composer.Locate(bounds,row,1.25,1920,1084);
         Require(slot is {Left:870, Right:1372, Center:1038},"避开原生圆环与权限按钮");
         long measured=slot!.At;
+        Require(slot.Fits(1920,1083,1.25,measured+200) && !slot.Fits(1920,1082,1.25,measured+200) &&
+            !slot.Fits(1920,1083,1.5,measured+200),"只容忍同 DPI 下一个物理像素的客户区波动");
+        Require(Embedded.StableAnchor(null,slot,1920,1084,1.25,measured+900)==slot &&
+            Embedded.StableAnchor(null,slot,1920,1084,1.25,measured+1350)==slot &&
+            Embedded.StableAnchor(null,slot,1920,1084,1.25,measured+1501)==null &&
+            Embedded.StableAnchor(null,slot,1920,1084,1.5,measured+100)==null &&
+            Embedded.StableAnchor(null,slot,1900,1084,1.25,measured+100)==null &&
+            Embedded.StableAnchor(slot with{Left=900},slot,1920,1084,1.25,measured+200)?.Left==900,
+            "短暂空读保留位置，超时、变更尺寸或 DPI 不复用，新坐标立即生效");
         Require(slot.Fits(1920,1084,1.25,measured) && !slot.Fits(1920,1084,1.5,measured) &&
             !slot.Fits(1920,1084,1.25,measured+2401),"同尺寸跨屏或定位过期时不复用旧坐标");
         var highDpi=Composer.Locate(new Rect(0,0,900,90),[new(12,35,90,42),new(824,35,54,42)],1.5,960,600);

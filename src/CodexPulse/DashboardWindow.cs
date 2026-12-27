@@ -40,9 +40,7 @@ static class DashboardWindow
         {
             if (source != null)
             {
-                source.Pinned = ui!.Pin;
-                source.History = ui.Tab is 2 or 3;
-                source.IncludeAgents = ui.Tab == 1;
+                source.Select(ui!.Pin,ui.Tab);
                 data = source.View;
             }
             Dark = IsDark(prefs.Theme);
@@ -56,7 +54,7 @@ static class DashboardWindow
         }
         ui = new(prefs, Refresh, window.Close) {
             Collapse = window.Close, Days = 7, Tab = demo ? 0 : 3,
-            Standalone = true, LocalOnly = !demo
+            Standalone = true, LocalOnly = !demo, Interactive = true
         };
         if (source != null)
         {
@@ -71,7 +69,7 @@ static class DashboardWindow
                     Panels.Viewer(dock!) is WheelScroll { Moving: true }) return;
                 // 切回用量统计时，过渡动画先显示上次的图表。数据即使已停止变化，也要补上这一帧。
                 var latest = source.View;
-                if (ReferenceEquals(data, latest) && !Panels.Pages(dock!).NeedsRefresh(latest, ui.Selected(latest)))
+                if (!ui.ReportExpired && ReferenceEquals(data, latest) && !Panels.Pages(dock!).NeedsRefresh(latest, ui.Selected(latest)))
                     return;
                 if (ui.Pin != null && latest.Issue == "" && ui.Selected(latest) == null)
                 {

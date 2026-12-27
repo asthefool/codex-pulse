@@ -1,4 +1,6 @@
 using static CodexPulse.UI;
+using System.Diagnostics;
+using System.Windows.Media.Animation;
 
 namespace CodexPulse;
 
@@ -37,14 +39,15 @@ sealed record UsageBucket(DateTime Start, int Count, Usage Tokens, ModelUsage[] 
 
 sealed class UsageTrend : Grid
 {
-    internal static string Fresh => Dark ? "#FFAD72" : "#DF631F";
-    internal static string Cache => Dark ? "#85B9FF" : "#3479BE";
+    internal static string Fresh => Dark ? "#FFAD72" : "#EB681D";
+    internal static string Cache => Dark ? "#83B8FF" : "#2976D6";
     internal static string Reason => Dark ? "#BCACFC" : "#8060C8";
-    internal static string Output => Dark ? "#56D5C4" : "#109E98";
-    internal static Border Dot(string shade) => new() { Background=B(shade), Width=5, Height=5, CornerRadius=new(3) };
+    internal static string Output => Dark ? "#57D8D2" : "#0796AB";
+    internal static Border Dot(string shade) => new() { Background=B(shade), Width=5.5, Height=5.5, CornerRadius=new(3) };
 
     readonly UsageBucket[] data;
     readonly bool hourly;
+    readonly TranslateTransform axisShift=new();
     readonly Canvas axis = new() { Height=18, IsHitTestVisible=false };
     readonly Canvas overlay = new() { IsHitTestVisible=false };
     readonly TextBlock highlight = T("", 11.5, Accent, true);
@@ -53,20 +56,29 @@ sealed class UsageTrend : Grid
     readonly int peak;
     readonly StackPanel title;
     readonly TextBlock hint;
-    readonly Dictionary<int, Border> cards = [];
+    readonly Dictionary<(int Index,bool Compact), TipCard> cards = [];
+    readonly TranslateTransform rulePosition=new(), pointPosition=new();
+    readonly Canvas cursor=new(){IsHitTestVisible=false,Visibility=Visibility.Hidden,UseLayoutRounding=false,SnapsToDevicePixels=false};
     readonly TranslateTransform travel = new();
-    const double CardWidth = 242;
-    readonly TranslateTransform lift = new();
-    readonly Border content = new() { ClipToBounds=true };
-    readonly Border inspector = new() { Width=CardWidth, Opacity=0, Visibility=Visibility.Hidden };
-    Point pointer, target;
-    double desiredHeight;
-    bool tracking, resuming;
-    long lastFrame;
+    const double CardWidth=242, CompactWidth=430;
+    const double BelowGain=.53;
+    readonly Canvas content = new();
+    TipCard? activeCard;
+    bool compact;
+    readonly TipPaper inspector = new() { Width=CardWidth, Opacity=0, Visibility=Visibility.Hidden,
+        UseLayoutRounding=false,SnapsToDevicePixels=false };
+    readonly TranslateTransform stem=new();
+    readonly ScaleTransform direction=new();
+    readonly System.Windows.Shapes.Path tail;
+    readonly TranslateTransform labelPosition=new();
+    Point pointer;
+    bool resuming;
     int selected = -1;
     ScrollViewer? viewport;
     internal SpeedTrace Chart { get; }
     internal int Selected => selected;
+    internal double MarkerX=>rulePosition.X;
+    internal Rect CardBounds=>inspector.Outline.Rect;
     // 浮卡在整个统计页上方，避免图表卡片按布局边界裁掉上半部。
     internal Canvas Details { get; } = new() { IsHitTestVisible=false };
 
@@ -81,55 +93,93 @@ sealed class UsageTrend : Grid
         int count = data.Length == 7 ? 7 : Math.Min(6, data.Length);
         var marks = Enumerable.Range(0, count).Select(i =>
             (int)Math.Round(i * (data.Length - 1d) / Math.Max(1, count - 1))).ToArray();
-        Chart = new SpeedTrace { Mini=true, Height=142, ZeroBased=true, UsageTicks=marks, Cursor=Cursors.Hand };
+        Chart = new SpeedTrace { Mini=true, Height=124, ZeroBased=true, UsageTicks=marks, Cursor=Cursors.Hand };
+        WheelScroll.PauseHover(Chart,()=>{
+            if(selected>=0)Chart.InspectAt(-1);
+            else if(inspector.Visibility==Visibility.Visible)Fade(inspector,0);
+        });
         Chart.Update(series, B(Cache), false);
         Chart.MorphFrom(previous);
         foreach (int i in marks)
         {
-            var label = T(Label(i), 11.5, Muted);
+            var label = T(Label(i), 11, Secondary);
             ticks.Add((i, label));
             axis.Children.Add(label);
         }
         axis.Children.Add(highlight);
-        title = Row(H("用量趋势"), Gap(7), T(hourly ? "今天" : $"近 {data.Length} 天", 12, Muted));
+        title = Row(SectionHeading("M2 2 V14 H15 M4 10 L7 7 10 9 14 4","用量趋势"), Gap(7), T(hourly ? "今天" : $"近 {data.Length} 天", 12, Muted));
         title.HorizontalAlignment = HorizontalAlignment.Left;
         hint = T(series[peak] == 0 ? "暂无用量" :
             (hourly ? $"按小时 · {data.Length} 个时段" : "按天") + "  ·  悬停查看", 11.5, Muted);
         var tag = T($"峰值  {Label(peak)}  ·  {K(series[peak])}", 11, Dark ? "#C5DFFF" : "#274868", true);
         peakTag = Box(tag, Dark ? "#29425D" : "#E5EFF9", 0, 6);
         peakTag.Padding = new(7, 2, 7, 2);
-        var shadow = new Border { Background=B(Surface),CornerRadius=new(11),
-            Effect=new System.Windows.Media.Effects.DropShadowEffect { Color=B(Dark?"#000000":"#172B46").Color,
-                BlurRadius=21, ShadowDepth=5, Direction=270, Opacity=Dark?.46:.18 } };
-        var paper = Box(content, Dark?"#282C32":Surface,0,11,true);
-        paper.BorderBrush=B(Dark?"#474C54":"#E1E6ED");
-        inspector.Child = new Grid { Children={shadow,paper}, RenderTransform=lift };
+        tail=new System.Windows.Shapes.Path{Data=Geometry.Parse("M0 0 L6 5 Q8 7 10 5 L16 0"),Stroke=inspector.Edge,
+            Fill=inspector.Fill,StrokeThickness=1,RenderTransform=new TransformGroup{Children={direction,stem}}};
+        content.Clip=inspector.Outline;
+        inspector.Child=new Canvas{Children={content,tail}};
         inspector.RenderTransform = travel;
+        highlight.RenderTransform=labelPosition;
         resuming = !changed && previous?.IsMouseOver==true;
         overlay.Children.Add(peakTag);
+        var rule=new System.Windows.Shapes.Line {Y2=Chart.Height,Stroke=B(Cache),StrokeThickness=1,
+            StrokeDashArray=new DoubleCollection{1,2},Opacity=.5,RenderTransform=rulePosition};
+        var dot=new Grid{Width=16,Height=16,RenderTransform=pointPosition};
+        dot.Children.Add(new System.Windows.Shapes.Ellipse{Fill=B(Cache),Opacity=.14});
+        dot.Children.Add(new System.Windows.Shapes.Ellipse{Width=8,Height=8,Fill=B(Cache),Stroke=B(Surface),StrokeThickness=1.5});
+        cursor.Children.Add(rule);
+        cursor.Children.Add(dot);
+        overlay.Children.Add(cursor);
         Details.Children.Add(inspector);
         var plot = new Grid { Children = { Chart, overlay } };
-        Children.Add(Stack(Pair(title,hint), Gap(24), plot, Gap(6), axis));
-        Chart.Inspect = (index,_,_) => Select(index);
-        // 浮卡跟随指针，只有跨过采样点的中线才切换数据。
-        Chart.MouseMove += (_,e) => Follow(e.GetPosition(Chart));
-        Chart.SizeChanged += (_,_) => ArrangeLabels();
+        Children.Add(Stack(Pair(title,hint), Gap(24), plot, Gap(6), new Border{Child=axis,RenderTransform=axisShift}));
+        Chart.Hover = (index,p) => {
+            if(index!=selected)Select(index);
+            if(index>=0)Follow(p);
+        };
+        Chart.CurveChanged=()=>{if(selected>=0)Follow(pointer);};
+        Chart.SizeChanged += (_,_) => {
+            rule.Y2=Chart.ActualHeight;
+            ArrangeLabels();
+            if(selected>=0)Follow(pointer);
+        };
         axis.SizeChanged += (_,_) => ArrangeLabels();
         Loaded += (_,_) =>
         {
             viewport = FindViewer();
-            if (viewport != null) viewport.ScrollChanged += OnScroll;
-            if (Chart.IsMouseOver) Chart.InspectAt(Mouse.GetPosition(Chart).X);
+            if (viewport != null){
+                viewport.ScrollChanged += OnScroll;
+                FitChart();
+            }
+            if (Chart.IsMouseOver) Chart.InspectPoint(Mouse.GetPosition(Chart));
+            PrepareCards();
             resuming = false;
         };
         Unloaded += (_,_) =>
         {
             if (viewport != null) viewport.ScrollChanged -= OnScroll;
-            StopTracking();
+            if(selected>=0)Chart.InspectAt(-1);
+            Stop();
             viewport = null;
         };
         if (changed && Motion.On)
             axis.Loaded += (_,_) => Motion.Reveal(axis);
+    }
+
+    // 纸面、阴影和裁切共用轮廓。弹簧只改几何和位移，不逐帧改布局高度。
+    sealed class TipPaper:Border
+    {
+        public readonly Brush Fill=B(Dark?"#282C32":Surface);
+        public readonly Brush Edge=B(Dark?"#474C54":"#DFE6EF");
+        public readonly RectangleGeometry Outline=new(){RadiusX=11,RadiusY=11};
+        readonly Brush shadow=B(Dark?"#0D000000":"#05172B46");
+        protected override void OnRender(DrawingContext dc)
+        {
+            dc.PushTransform(new TranslateTransform(0,4));
+            for(int i=8;i>0;i--)dc.DrawGeometry(null,new Pen(shadow,2+i*i*.36),Outline);
+            dc.Pop();
+            dc.DrawGeometry(Fill,new Pen(Edge,1),Outline);
+        }
     }
 
     ScrollViewer? FindViewer()
@@ -141,8 +191,18 @@ sealed class UsageTrend : Grid
 
     void OnScroll(object sender, ScrollChangedEventArgs e)
     {
-        if (selected >= 0 && e.VerticalChange != 0)
-            Follow(Chart.IsMouseOver ? Mouse.GetPosition(Chart) : pointer,true);
+        if(e.ViewportHeightChange!=0)FitChart();
+        if (selected >= 0 && (e.VerticalChange != 0 || e.ViewportHeightChange!=0))
+            Follow(Chart.IsMouseOver ? Mouse.GetPosition(Chart) : pointer);
+    }
+
+    // 最小窗口中，图表即便恰好居中，也为紧凑明细留出上下至少一侧的空间。
+    void FitChart()
+    {
+        if(viewport is not {ViewportHeight:>0} viewer)return;
+        double height=viewer.TranslatePoint(new Point(0,viewer.ViewportHeight),Details).Y
+            -viewer.TranslatePoint(new Point(),Details).Y;
+        Chart.MaxHeight=Math.Clamp(height-2*(86+4),104,Chart.Height);
     }
 
     static double WidthOf(FrameworkElement element)
@@ -162,125 +222,325 @@ sealed class UsageTrend : Grid
         Canvas.SetTop(peakTag, -21);
         highlight.Visibility = active ? Visibility.Visible : Visibility.Hidden;
         highlight.Text = active ? Label(selected) : "";
-        double size = WidthOf(highlight);
-        double x = active ? Left(selected,size) : 0;
-        Canvas.SetLeft(highlight,x);
-        foreach (var (index,text) in ticks)
-        {
-            double w = WidthOf(text);
-            double left = Left(index,w);
-            Canvas.SetLeft(text,left);
-            text.Visibility = active && left < x+size+6 && left+w+6 > x ? Visibility.Hidden : Visibility.Visible;
+        if(active)WidthOf(highlight);
+        foreach (var (index,text) in ticks)Canvas.SetLeft(text,Left(index,WidthOf(text)));
+        PositionLabel();
+    }
+
+    void PositionLabel()
+    {
+        double size=highlight.DesiredSize.Width;
+        double x=Math.Clamp(MarkerX-size/2,0,Math.Max(0,Chart.ActualWidth-size));
+        labelPosition.X=x;
+        foreach(var (index,text) in ticks){
+            double left=Canvas.GetLeft(text);
+            bool hide=selected>=0 && (index==selected || left<x+size+5 && left+text.DesiredSize.Width+5>x);
+            text.Visibility=hide?Visibility.Hidden:Visibility.Visible;
         }
     }
 
     void Select(int index)
     {
-        if (selected == index) return;
         bool entering = selected < 0;
         selected = index;
-        ArrangeLabels();
+        sweep.Changed();
+        cursor.Visibility=index<0?Visibility.Hidden:Visibility.Visible;
+        if(entering || index<0)ArrangeLabels();
+        else{
+            highlight.Text=Label(index);
+            WidthOf(highlight);
+        }
         if (index < 0)
         {
-            StopTracking();
+            Stop();
+            axisShift.Y=0;
             Fade(title,1);
             Fade(hint,1);
             Fade(inspector,0);
             return;
         }
-        if (!cards.TryGetValue(index,out var card)) cards[index] = card = Detail(data[index]);
-        content.Child = card;
-        card.Measure(new Size(CardWidth-2,double.PositiveInfinity));
-        desiredHeight = card.DesiredSize.Height+2;
-        bool fresh = inspector.Visibility!=Visibility.Visible;
-        inspector.Visibility = Visibility.Visible;
-        var point = Chart.IsMouseOver ? Mouse.GetPosition(Chart) : new Point(Chart.SampleX(index),0);
-        Follow(point,fresh);
-        if (entering)
-        {
-            Fade(inspector,1);
-            if (Animate && fresh)
-                lift.BeginAnimation(TranslateTransform.YProperty,Motion.Ease(5,0,125));
-        }
-        else if (Animate)
-        {
-            // 保留外壳和投影，只淡入新时段的读数。
-            card.BeginAnimation(OpacityProperty,Motion.Ease(.78,1,85));
+        fresh=inspector.Visibility!=Visibility.Visible;
+        inspector.Visibility=Visibility.Visible;
+        if(entering)Fade(inspector,1);
+    }
+
+    // 用空闲时间准备卡片，页面换走、实时更新或高频滚动时让出 UI 线程。
+    async void PrepareCards()
+    {
+        if(!IsVisible || viewport==null)return;
+        bool dense=AvailableSpace().Compact;
+        double width=WidthFor(dense);
+        bool emptyReady=false;
+        foreach(int i in Enumerable.Range(0,data.Length).OrderByDescending(i=>data[i].Models.Length)){
+            if(data[i].Count==0){
+                if(emptyReady)continue;
+                emptyReady=true;
+            }
+            await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.ContextIdle);
+            if(!IsLoaded || !IsVisible || viewport is WheelScroll {Moving:true} || selected>=0)return;
+            GetCard(i,dense,width);
         }
     }
 
-    bool Animate => Motion.On && IsLoaded && !resuming;
+    TipCard GetCard(int index,bool dense,double width)
+    {
+        // 空时段只有时间变化，复用同一套文字和度量。
+        var key=(data[index].Count==0?-1:index,dense);
+        if(!cards.TryGetValue(key,out var card)){
+            cards[key]=card=Detail(data[index],dense);
+            card.Visibility=Visibility.Hidden;
+            Canvas.SetLeft(card,1);
+            Canvas.SetTop(card,1);
+            content.Children.Add(card);
+        }
+        if(card.Width!=width-2)card.Width=width-2;
+        if(!card.IsMeasureValid)card.Measure(new Size(width-2,double.PositiveInfinity));
+        return card;
+    }
+
+    double MeasureCard(double width)
+    {
+        var card=GetCard(selected,compact,width);
+        if(activeCard!=card){
+            if(activeCard!=null)activeCard.Visibility=Visibility.Hidden;
+            activeCard=card;
+            card.Reveal(extent.Value);
+            card.Visibility=Visibility.Visible;
+        }
+        if(data[selected].Count==0 && card.Index!=selected){
+            card.Time.Text=When(data[selected]);
+            card.Index=selected;
+        }
+        if(inspector.Width!=width)inspector.Width=width;
+        double h=card.DesiredSize.Height+2;
+        if(inspector.Height!=h)inspector.Height=h;
+        return h;
+    }
+
+    bool Animate => Motion.On && IsLoaded && IsVisible && !resuming && viewport is not WheelScroll {Moving:true};
 
     void Fade(UIElement element, double to)
     {
-        if ((double)element.GetAnimationBaseValue(OpacityProperty)==to) return;
+        if ((double)element.GetAnimationBaseValue(OpacityProperty)==to && (element!=inspector || Animate))return;
         double from = element.Opacity;
         element.Opacity = to;
-        var fade = Animate ? Motion.Ease(from,to,to==1?120:85) : null;
+        var fade = Animate ? Motion.Ease(from,to,to==1?125:115) : null;
         if (element==inspector && to==0)
         {
             if (fade==null) inspector.Visibility=Visibility.Hidden;
-            else fade.Completed+=(_,_)=>{ if (selected<0) inspector.Visibility=Visibility.Hidden; };
+            else{
+                // 擦过边缘又移回时保留上一帧亮度，避免突然闪灭。
+                fade.EasingFunction=new SineEase {EasingMode=EasingMode.EaseInOut};
+                fade.Completed+=(_,_)=>{ if (selected<0) inspector.Visibility=Visibility.Hidden; };
+            }
         }
         element.BeginAnimation(OpacityProperty,fade);
     }
 
-    void Follow(Point p, bool snap=false)
+    // 每帧只读最后一次输入。位置与尺寸各自保留当前速度，折返时不用重新从零开始。
+    internal struct Spring
     {
-        if (selected < 0) return;
-        pointer = p;
-        var origin = Chart.TranslatePoint(new Point(),Details);
-        var viewer = viewport ?? FindViewer();
-        double edge = viewer==null ? 4 : 5 + viewer.TranslatePoint(new Point(),Details).Y;
-        double maxY = viewer==null ? Details.ActualHeight-4 : edge+viewer.ViewportHeight-10;
-        double x = p.X-CardWidth/2, y = origin.Y+p.Y-desiredHeight-15;
-        // 上方空间不足时移到指针旁。固定卡宽，避免在相邻空档反复翻边。
-        if (y < edge && viewer!=null)
+        public double Value,Velocity;
+        public void Reset(double value){Value=value;Velocity=0;}
+        public void Move(double target,double rate,double dt)
         {
-            x = p.X < Chart.ActualWidth/2 ? p.X+12 : p.X-CardWidth-12;
-            y = origin.Y+p.Y-desiredHeight/2;
+            double dx=Value-target,b=Velocity+rate*dx,k=Math.Exp(-rate*dt);
+            Value=target+(dx+b*dt)*k;
+            Velocity=(Velocity-rate*b*dt)*k;
+            if(Math.Abs(Value-target)<.12 && Math.Abs(Velocity)<10)Reset(target);
         }
-        target = new(origin.X+Math.Clamp(x,0,Math.Max(0,Chart.ActualWidth-CardWidth)),
-            Math.Clamp(y,edge,Math.Max(edge,maxY-desiredHeight)));
-        bool covers = target.Y < origin.Y-20 && target.Y+desiredHeight > origin.Y-50;
-        Fade(title,covers && target.X < origin.X+title.ActualWidth+6 ? 0 : 1);
-        Fade(hint,covers && target.X+CardWidth+hint.ActualWidth+6 > origin.X+Chart.ActualWidth ? 0 : 1);
-        if (snap || !Animate)
+    }
+
+    // 用最近约 30 ms 的实际位移估计扫动速度。快速路过的时段只换摘要，
+    // 一旦放慢或停在同一时段就展开，避免每经过一个峰值都伸缩一次。
+    internal struct Sweep(double start)
+    {
+        double last=start,speed,age;
+        public void Changed()=>age=0;
+        public bool Passing(double x,double dt)
         {
-            Apply(1);
-            return;
+            if(dt<=0)return false;
+            age+=dt;
+            double blend=1-Math.Exp(-dt*32);
+            speed+=(Math.Abs(x-last)/dt-speed)*blend;
+            last=x;
+            return age<.085 && speed>260;
         }
-        if (tracking) return;
-        tracking = true;
-        lastFrame = System.Diagnostics.Stopwatch.GetTimestamp();
-        CompositionTarget.Rendering += Track;
     }
 
-    void StopTracking()
+    enum Placement { Above, Below, Left, Right }
+    Placement placement;
+    Sweep sweep;
+    Spring horizontal,vertical,extent;
+    Point origin, goal;
+    double topEdge,bottomEdge,desiredHeight,limit,belowStart;
+    bool tracking,fresh;
+    long stamp;
+
+    // 只根据视口确定方向和排版，切时段时始终为完整的三行明细预留空间。
+    (double Above,double Below,bool Compact) AvailableSpace()
     {
-        if (!tracking) return;
-        CompositionTarget.Rendering -= Track;
-        tracking = false;
+        origin=Chart.TranslatePoint(new Point(),Details);
+        var viewer=viewport??FindViewer();
+        topEdge=viewer==null ? 4 : viewer.TranslatePoint(new Point(0,4),Details).Y;
+        bottomEdge=viewer==null ? Details.ActualHeight-4 :
+            viewer.TranslatePoint(new Point(0,viewer.ViewportHeight-4),Details).Y;
+        double above=origin.Y-topEdge,below=bottomEdge-origin.Y-Chart.ActualHeight;
+        return (above,below,Chart.ActualWidth>=420 && Math.Max(above,below)<(below>above?219:188));
     }
 
-    // 每帧只追踪最新坐标，连续移动或突然反向时不反复重启动画。
-    void Track(object? sender, EventArgs args)
+    double WidthFor(bool dense)=>dense?Math.Min(CompactWidth,Chart.ActualWidth):CardWidth;
+
+    void Follow(Point p)
     {
-        long now = System.Diagnostics.Stopwatch.GetTimestamp();
-        double dt = System.Diagnostics.Stopwatch.GetElapsedTime(lastFrame,now).TotalMilliseconds;
-        lastFrame=now;
-        // 大小变化略慢，纯指针移动优先跟手。位置和高度同步插值，底边不越过指针。
-        double tau = Math.Abs(desiredHeight-inspector.Height)>1 ? 42 : 24;
-        Apply(1-Math.Exp(-dt/tau));
+        if(selected<0)return;
+        pointer=p;
+        // 光点和读数响应本次输入。浮卡跟随手势，曲线的高度不参与下方浮卡的移动。
+        var point=Chart.MarkerAt(p.X);
+        rulePosition.X=point.X;
+        pointPosition.X=point.X-8;
+        pointPosition.Y=point.Y-8;
+        PositionLabel();
+
+        var previous=placement;
+        bool wasCompact=compact;
+        var space=AvailableSpace();
+        compact=space.Compact;
+        double w=Chart.ActualWidth,h=Chart.ActualHeight;
+        bool below=space.Below>space.Above;
+        double room=below?space.Below:space.Above;
+        bool side=room<(compact?82:186);
+        if(side)compact=false;
+        double width=side?Math.Min(CardWidth,Math.Max(180,w*.5-14)):WidthFor(compact);
+        desiredHeight=MeasureCard(width);
+        double u=Math.Clamp(p.X/Math.Max(1,w),0,1);
+        // 让卡面略偏向指针左边。将整条横轴映射到可用行程，靠近边缘仍能移动。
+        double x=(w-width)*u*(.54+.46*u),y;
+        bool raiseAxis=below && room<116;
+        if(side){
+            bool right=p.X<w/2+(previous==Placement.Right?5:previous==Placement.Left?-5:0);
+            placement=right?Placement.Right:Placement.Left;
+            x=right?p.X+16:p.X-width-16;
+            y=origin.Y+p.Y;
+        }else if(below){
+            placement=Placement.Below;
+            // 留出完整横轴和尖角，纵向行程由指针控制。低矮视口的刻度改放在图上方。
+            belowStart=origin.Y+h+(raiseAxis?11:32);
+            limit=origin.Y+Math.Max(p.Y,point.Y)+9;
+            y=belowStart+BelowGain*p.Y;
+        }else{
+            placement=Placement.Above;
+            limit=origin.Y+Math.Min(p.Y,point.Y)-11;
+            y=origin.Y+.72*p.Y-18;
+            // 靠近高峰时预先让出空间，保留纵向手势的分量。
+            for(int i=0;i<data.Length;i++){
+                double high=(h-10)*data[i].Tokens.Total/Math.Max(1d,data[peak].Tokens.Total);
+                double dx=Math.Abs(Chart.SampleX(i)-p.X);
+                y=Math.Min(y,origin.Y+h-21-high+dx*.68+(p.Y-h)*.36);
+            }
+        }
+        axisShift.Y=placement==Placement.Below && raiseAxis ? -h-26:0;
+        goal=new(origin.X+Math.Clamp(x,0,Math.Max(0,w-width)),y);
+        bool animate=Animate;
+        bool reset=fresh || placement!=previous || wasCompact!=compact || !animate;
+        if(reset){
+            sweep=new(p.X);
+            horizontal.Reset(goal.X);
+            bool above=placement==Placement.Above;
+            vertical.Reset(goal.Y+(animate?(above?7:-7):0));
+            extent.Reset(desiredHeight);
+            tail.Visibility=placement is Placement.Above or Placement.Below?Visibility.Visible:Visibility.Hidden;
+            direction.ScaleY=above?1:-1;
+            fresh=false;
+        }
+        if(reset || !tracking)Present();
+        if(!animate){Stop();return;}
+        if(tracking || Settled)return;
+        stamp=Stopwatch.GetTimestamp();
+        CompositionTarget.Rendering+=Advance;
+        tracking=true;
     }
 
-    void Apply(double amount)
+    bool Settled=>horizontal.Value==goal.X && vertical.Value==goal.Y && extent.Value==desiredHeight;
+    void Stop()
     {
-        double Step(double a,double b) => !double.IsFinite(a) || Math.Abs(a-b)<.45 ? b : a+(b-a)*amount;
-        travel.X = Step(travel.X,target.X);
-        travel.Y = Step(travel.Y,target.Y);
-        inspector.Height = Step(inspector.Height,desiredHeight);
-        if (travel.X==target.X && travel.Y==target.Y && inspector.Height==desiredHeight) StopTracking();
+        if(!tracking)return;
+        CompositionTarget.Rendering-=Advance;
+        tracking=false;
+    }
+
+    void Advance(object? sender,EventArgs args)
+    {
+        if(selected<0 || !IsLoaded || !IsVisible){Stop();return;}
+        long now=Stopwatch.GetTimestamp();
+        double dt=Stopwatch.GetElapsedTime(stamp,now).TotalSeconds;
+        stamp=now;
+        Step(dt);
+    }
+
+    void Step(double dt)
+    {
+        horizontal.Move(goal.X,80,dt);
+        vertical.Move(goal.Y,63,dt);
+        bool passing=sweep.Passing(pointer.X,dt);
+        double target=passing ? activeCard!.SummaryHeight : desiredHeight;
+        extent.Move(target,40,dt);
+        Present();
+        if(Settled)Stop();
+    }
+
+    void Present()
+    {
+        double width=inspector.Width,h=extent.Value;
+        double x=horizontal.Value,y=vertical.Value;
+        switch(placement){
+            case Placement.Above:y=Math.Min(y,limit)-h;break;
+            case Placement.Below:
+                double range=BelowGain*Chart.ActualHeight;
+                y=belowStart+(y-belowStart)*Math.Clamp((bottomEdge-h-belowStart)/range,0,1);
+                y=Math.Max(y,limit);
+                break;
+            case Placement.Left:x=Math.Min(x,origin.X+pointer.X-width-7);y-=h/2;break;
+            case Placement.Right:x=Math.Max(x,origin.X+pointer.X+7);y-=h/2;break;
+        }
+        x=Math.Clamp(x,origin.X,Math.Max(origin.X,origin.X+Chart.ActualWidth-width));
+        y=Math.Clamp(y,topEdge,Math.Max(topEdge,bottomEdge-h));
+        travel.X=x;
+        travel.Y=y;
+        stem.X=Math.Clamp(origin.X+MarkerX-x-8,10,width-26);
+        stem.Y=placement==Placement.Above?h-1:1;
+        var bounds=new Rect(0,0,width,h);
+        if(inspector.Outline.Rect!=bounds)inspector.Outline.Rect=bounds;
+        activeCard!.Reveal(h);
+        bool covers=y<origin.Y-20 && y+h>origin.Y-50;
+        Fade(title,covers && x<origin.X+title.ActualWidth+6 ? 0 : 1);
+        Fade(hint,covers && x+width+hint.ActualWidth+6>origin.X+Chart.ActualWidth ? 0 : 1);
+    }
+
+    // 摘要立即更新，整行有空间才出现。浮卡变高时不缩放字体，也不露出半行。
+    sealed class TipCard(TextBlock time,StackPanel rows):Border
+    {
+        public TextBlock Time=>time;
+        public int Index=-1;
+        public StackPanel? Models;
+        public double SummaryHeight=>2+Padding.Top+Padding.Bottom+rows.Children[0].DesiredSize.Height+
+            (rows.Children.Count>1?rows.Children[1].DesiredSize.Height:0);
+
+        public void Reveal(double height)
+        {
+            void Show(StackPanel items,bool summary){
+                double space=height-2-Padding.Top;
+                for(int i=0;i<items.Children.Count;i++){
+                    var row=items.Children[i];
+                    space-=row.DesiredSize.Height;
+                    if(i==0 && summary)continue;
+                    double opacity=Math.Clamp(space/Padding.Bottom,0,1);
+                    if(row.Opacity!=opacity)row.Opacity=opacity;
+                }
+            }
+            Show(rows,true);
+            if(Models!=null)Show(Models,false);
+        }
     }
 
     static FrameworkElement Meter(ModelUsage m,long total)
@@ -299,36 +559,49 @@ sealed class UsageTrend : Grid
         return bar;
     }
 
-    Border Detail(UsageBucket item)
+    // 思考档位保留在模型名之后，省略号只截断过长的模型名。
+    string When(UsageBucket item)=>hourly ? $"{item.Start:M月d日 HH:mm} – {item.Start.Hour+1:00}:00" : $"{item.Start:yyyy年M月d日}";
+
+    TipCard Detail(UsageBucket item,bool compact)
     {
         var u = item.Tokens;
-        string when = hourly ? $"{item.Start:M月d日 HH:mm} – {item.Start.Hour+1:00}:00" : $"{item.Start:yyyy年M月d日}";
-        var head = Pair(T(when,11,Muted),T($"{item.Count:N0} 次",11,Muted,true));
+        var time=T(When(item),11,Muted);
+        var head = Pair(time,T($"{item.Count:N0} 次",11,Muted,true));
         var amount = T(K(u.Total),16,Ink,true);
         var cost = item.Cost;
         var price = T((cost.Partial?"部分 ":"")+cost.Dollars,12,cost.Priced==0?Muted:Cache,true);
-        var rows = Stack(head,Gap(2),Pair(Row(amount,Gap(4),T("TOKEN",10,Muted,true)),price));
+        var total = Pair(Row(amount,Gap(4),T("TOKEN",10,Muted,true)),price);
+        var rows = compact && item.Count==0?Stack(Cells((-1,head),(22,Gap(1)),(-1,total))) : Stack(head,total);
+        var card=new TipCard(time,rows) { Child=rows,Padding=new(10,compact?4:8,10,compact?4:8),VerticalAlignment=VerticalAlignment.Top };
         if (item.Count > 0)
         {
+            var models=compact?Stack():rows;
             foreach (var model in item.Models)
             {
                 var share = u.Total > 0 ? (double)model.Total/u.Total : 0;
-                var label = T(model.Name,11.5,Ink);
+                var label = ModelLabel(model.Name);
                 var ratio = T(P(100*share),10.5,Muted);
                 ratio.TextAlignment = TextAlignment.Right;
                 ratio.Width = 43;
-                rows.Children.Add(Gap(5));
-                rows.Children.Add(Pair(label,Row(Gap(5),T(K(model.Total),11.5,Ink,true),ratio)));
-                rows.Children.Add(Gap(2.5));
-                rows.Children.Add(Meter(model,u.Total));
+                models.Children.Add(Stack(Gap(compact?2:5),Pair(label,Row(Gap(5),T(K(model.Total),11.5,Ink,true),ratio)),
+                    Gap(compact?1:2.5),Meter(model,u.Total)));
             }
             FrameworkElement Part(string label, long? count, string color) =>
                 Stack(Row(Dot(color),Gap(3),T(label,10,Muted)),Gap(1),T(count is long n?K(n):"—",11.5,Ink,true));
-            rows.Children.Add(new Border { Height=1,Background=B(Line),Margin=new(0,6,0,5) });
-            rows.Children.Add(Cells((-1,u.CacheKnown?Part("新输入",u.Input-u.Cached,Fresh):Part("总输入",u.Input,Slate)),
+            var parts=Cells((-1,u.CacheKnown?Part("新输入",u.Input-u.Cached,Fresh):Part("总输入",u.Input,Slate)),
                 (-1,Part("缓存",u.CacheKnown?u.Cached:null,Cache)),(-1,Part("推理",u.Reasoning,Reason)),
-                (-1,u.Body is long body?Part("其余输出",body,Output):Part("总输出",u.Output,Output))));
+                (-1,u.Body is long body?Part("其余输出",body,Output):Part("总输出",u.Output,Output)));
+            if(compact){
+                var divider=new Border { Width=1,Background=B(Line),Margin=new(0,2,0,2) };
+                rows.Children.Add(Stack(Gap(2),parts));
+                card.Models=models;
+                card.Child=null;
+                card.Child=Cells((-1,rows),(20,divider),(-1,models));
+            }else{
+                var divider=new Border { Height=1,Background=B(Line),Margin=new(0,6,0,5) };
+                rows.Children.Add(Stack(divider,parts));
+            }
         }
-        return new Border { Child=rows,Padding=new(10,8,10,8),VerticalAlignment=VerticalAlignment.Top };
+        return card;
     }
 }

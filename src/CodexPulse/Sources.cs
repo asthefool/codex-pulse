@@ -197,10 +197,36 @@ class Engine
     DateTime scan;
     List<Meta> catalog = [];
     string previous = "";
-    public volatile bool History;
-    public volatile bool IncludeAgents;
-    public volatile string? Pinned;
+    sealed record Scope(string? Pinned,bool Agents,bool History);
+    volatile Scope scope=new(null,false,false);
+    readonly SemaphoreSlim wake=new(0,1);
+    // 界面线程一次提交选中项和读取范围。切页无需等到下一次定时轮询。
+    public void Select(string? pinned,int tab)
+    {
+        bool agents=tab==1, history=tab is 2 or 3;
+        var old=scope;
+        if(old.Pinned==pinned && old.Agents==agents && old.History==history)return;
+        scope=new(pinned,agents,history);
+        if((agents || history || pinned!=old.Pinned) && wake.CurrentCount==0)wake.Release();
+    }
     public volatile Frame View = new("", [], 0, "正在读取本机会话");
+    // 只并行读取独立的新会话。文件内按行处理继承边界和晚到记录，完成顺序不能改变同时间会话的归属。
+    internal static Ledger?[] ReadHistory(List<Ledger> files)
+    {
+        var ready=new Ledger?[files.Count];
+        var options=new ParallelOptions{MaxDegreeOfParallelism=Math.Clamp(Environment.ProcessorCount/2,1,4)};
+        Parallel.For(0,files.Count,options,i=>{
+            var ledger=files[i];
+            try{
+                ledger.Poll();
+                ready[i]=ledger;
+            }
+            catch(Exception ex) when(ex is IOException or UnauthorizedAccessException){
+                // 读取中途失败，丢弃未完成的实例，下次从头重试。
+            }
+        });
+        return ready;
+    }
     public void Step(int pid, bool full = false)
     {
         var id = route.Read(pid);
@@ -215,10 +241,12 @@ class Engine
             foreach (var old in ledgers.Keys.Where(k => !valid.Contains(k)).ToList()) { ledgers.Remove(old); views.Remove(old); }
         }
         previous = id;
-        bool history = full || History;
-        string? pinned = Pinned;
-        var family=IncludeAgents || full?CallIndex.Family(catalog,pinned??id):null;
+        var selection=scope;
+        bool history = full || selection.History;
+        string? pinned = selection.Pinned;
+        var family=selection.Agents || full?CallIndex.Family(catalog,pinned??id):null;
         int failed = 0, missing = 0;
+        List<Ledger>? initial=null;
         foreach (var meta in catalog.OrderByDescending(x => x.Id == id))
         {
             try
@@ -229,16 +257,40 @@ class Engine
                 if (!ledgers.TryGetValue(meta.Id, out var l) || l.Offset > file.Length || l.Info.File != meta.File)
                 {
                     // 调用明细只追踪选中任务的子树，统计和会话列表才加载全部历史。
-                    l = ledgers[meta.Id] = new(meta);
+                    l = new(meta);
+                    if(index?.Info.Id==meta.Id)index=null;
+                    changed |= views.Remove(meta.Id);
+                    if(history){
+                        ledgers.Remove(meta.Id);
+                        (initial??=[]).Add(l);
+                        continue;
+                    }
+                    ledgers[meta.Id]=l;
                 }
                 bool dirty = l.Info != meta; l.Info = meta;
-                if ((file.Length != l.Offset && l.Poll()) || dirty || !views.ContainsKey(meta.Id))
+                bool advanced=file.Length!=l.Offset && l.Poll();
+                if (advanced || dirty || !views.ContainsKey(meta.Id))
                 {
-                    views[meta.Id] = l.Freeze(); changed = true;
+                    var next=l.Freeze();
+                    if(views.TryGetValue(meta.Id,out var old)){
+                        // 分类属于独立读取器。仅追加正文时保留对应读数，下面仍推进分类偏移。
+                        if(old.Breakdown!=null && old.Latest==next.Latest)
+                            next=next with{Breakdown=old.Breakdown};
+                        if(next==old)continue;
+                    }
+                    views[meta.Id] = next; changed = true;
                 }
             }
             catch (IOException) { failed++; }
             catch (UnauthorizedAccessException) { failed++; }
+        }
+        if(initial!=null){
+            foreach(var ledger in ReadHistory(initial)){
+                if(ledger==null){failed++;continue;}
+                ledgers[ledger.Info.Id]=ledger;
+                views[ledger.Info.Id]=ledger.Freeze();
+                changed=true;
+            }
         }
         string issue = failed > 0 ? $"{failed} 个会话读取失败" :
             id!="" && !views.ContainsKey(id) && catalog.Any(m=>m.Id==id) ? "当前会话的本地记录不可用，请检查是否已同步到这台电脑" : "";
@@ -254,7 +306,8 @@ class Engine
             }
         }else index=null;
         // 请求日志可能比用量记录晚到。独立刷新计时，避免等待下一步才显示上一条的速度。
-        var samples=timings.Read(views.Values.Where(s=>s.Info.Id==selected || family?.Contains(s.Info.Id)==true));
+        // 只有明细消费计时。离开该页保留上一批读数，切回时仍执行缓存校验。
+        var samples=family==null?View.Timings:timings.Read(views.Values.Where(s=>family.Contains(s.Info.Id)));
         if (changed || View.Issue != issue || View.Active != id || !ReferenceEquals(View.Timings,samples) ||
             history && (!View.HistoryReady || View.MissingFiles!=missing))
             View = new(id, views.Values.OrderByDescending(x => x.Last).ToArray(), catalog.Count, issue){
@@ -277,7 +330,7 @@ class Engine
                 };
                 if (View.Issue != message || View.Active != "") View = View with { Active = "", Issue = message };
             }
-            await Task.Delay(1050, token);
+            await wake.WaitAsync(1050,token);
         }
     }
 }

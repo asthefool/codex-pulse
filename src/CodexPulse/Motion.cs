@@ -14,22 +14,29 @@ static class Motion {
  public static DoubleAnimation Glide(double from,double to,int ms)=>new(from,to,TimeSpan.FromMilliseconds(ms)){
   EasingFunction=new Damped{EasingMode=EasingMode.EaseIn},FillBehavior=FillBehavior.Stop
  };
- public static void Dashboard(FrameworkElement page,bool opening,Action? complete=null){
-  if(!On){complete?.Invoke();return;}
+ public static void Dashboard(FrameworkElement page,bool opening,Action? complete=null,bool reversing=false){
+  if(!On){
+   page.BeginAnimation(UIElement.OpacityProperty,null);
+   page.RenderTransform=Transform.Identity;
+   complete?.Invoke();return;
+  }
   page.RenderTransformOrigin=new(.88,1);
-  double start=opening?.948:1,y=opening?14:0;
+  // 只有收起途中折返才沿用旧变换。失焦直接隐藏时，上一帧通常已经完全展开。
+  double start=opening?.976:1,y=opening?9:0;
   double previousOpacity=opening?0:page.Opacity;
-  if(page.RenderTransform is TransformGroup previous && previous.Children.Count==2){
+  if((!opening || reversing) && page.RenderTransform is TransformGroup previous && previous.Children.Count==2){
    previousOpacity=page.Opacity;
    start=((ScaleTransform)previous.Children[0]).ScaleX;
    y=((TranslateTransform)previous.Children[1]).Y;
   }
   var scale=new ScaleTransform();var move=new TranslateTransform();
   page.RenderTransform=new TransformGroup{Children={scale,move}};
-  int ms=opening?280:165;
-  var zoom=Glide(start,opening?1:.96,ms);
-  var rise=Glide(y,opening?0:11,ms);
-  var fade=Ease(previousOpacity,opening?1:0,opening?155:ms);
+  int ms=opening?235:155;
+  var zoom=Glide(start,opening?1:.98,ms);
+  var rise=Glide(y,opening?0:7,ms);
+  var fade=new DoubleAnimation(previousOpacity,opening?1:0,TimeSpan.FromMilliseconds(opening?150:ms)){
+   EasingFunction=new SineEase{EasingMode=opening?EasingMode.EaseOut:EasingMode.EaseInOut},FillBehavior=FillBehavior.Stop
+  };
   if(!opening){
    zoom.FillBehavior=rise.FillBehavior=fade.FillBehavior=FillBehavior.HoldEnd;
    fade.Completed+=(_,_)=>complete?.Invoke();
@@ -55,7 +62,6 @@ static class Motion {
   }
   double distance=Math.Abs(target-from)/width;
   var glide=preview?Ease(from,target,135):Glide(from,target,distance<.35?165:235);
-  glide.BeginTime=TimeSpan.FromMilliseconds(preview?-5:-12);
   move.BeginAnimation(TranslateTransform.XProperty,glide);
   if(preview || distance<.35){
    double end=preview?1.034:1;
@@ -78,33 +84,31 @@ static class Motion {
   brush.BeginAnimation(SolidColorBrush.ColorProperty,On?
     new ColorAnimation(from,to,TimeSpan.FromMilliseconds(150)){FillBehavior=FillBehavior.Stop}:null);
  }
- // 仅合成内容视口。反向点击时从正在显示的位置与透明度接续。
- public static void Turn(Border incoming,Border outgoing,int direction){
-  Panel.SetZIndex(outgoing,0);
-  Panel.SetZIndex(incoming,1);
-  void Transition(Border page,bool enter){
+ // 新页从上方覆盖。折返时保留叠放顺序，连切第三页也要等它盖住下层，不能提前清空。
+ public static void Turn(Border incoming,IEnumerable<Border> pages,int direction){
+  var layers=pages.OrderBy(p=>p==incoming && p.Opacity==0?int.MaxValue:Panel.GetZIndex(p)).ToArray();
+  int target=Array.IndexOf(layers,incoming);
+  const int ms=155;
+  var span=TimeSpan.FromMilliseconds(ms);
+  for(int i=0;i<layers.Length;i++){
+   var page=layers[i];
+   Panel.SetZIndex(page,i);
    double alpha=page.Opacity;
-   double start=enter && alpha<=0?direction*5:(page.RenderTransform as TranslateTransform)?.X??0;
-   var move=new TranslateTransform();
+   page.Opacity=i==target?1:0;
+   if(i!=target && alpha==0){
+    page.BeginAnimation(UIElement.OpacityProperty,null);
+    continue;
+   }
+   double x=alpha==0?direction*4:(page.RenderTransform as TranslateTransform)?.X??0;
+   double end=i<target?x:i==target?0:-direction*4;
+   var move=new TranslateTransform(end,0);
    page.RenderTransform=move;
-   page.Opacity=enter?1:0;
-   // 让位移在文字清晰前基本结束，避免高对比度文字在亚像素间缓慢漂移。
-   var slide=Glide(start,enter?0:-direction*3,enter?132:72);
-   var lead=TimeSpan.FromMilliseconds(-12);
-   slide.BeginTime=lead;
-   move.BeginAnimation(TranslateTransform.XProperty,slide);
-   DoubleAnimationBase fade;
-   if(enter){
-    var reveal=new DoubleAnimationUsingKeyFrames{FillBehavior=FillBehavior.Stop};
-    reveal.KeyFrames.Add(new LinearDoubleKeyFrame(alpha,TimeSpan.Zero));
-    reveal.KeyFrames.Add(new SplineDoubleKeyFrame(1,TimeSpan.FromMilliseconds(130),new KeySpline(.35,.035,.18,1)));
-    fade=reveal;
-   }else fade=Ease(alpha,0,46);
-   fade.BeginTime=lead;
-   page.BeginAnimation(UIElement.OpacityProperty,fade);
+   if(x!=end)move.BeginAnimation(TranslateTransform.XProperty,Glide(x,end,ms));
+   double to=i<target?alpha:i==target?1:0;
+   page.BeginAnimation(UIElement.OpacityProperty,new DoubleAnimation(alpha,to,span){
+    EasingFunction=new SineEase{EasingMode=EasingMode.EaseInOut},FillBehavior=FillBehavior.Stop
+   });
   }
-  Transition(outgoing,false);
-  Transition(incoming,true);
  }
  public static void OpenSheet(FrameworkElement sheet){
   if(!On)return;
@@ -117,11 +121,19 @@ static class Motion {
   scale.BeginAnimation(ScaleTransform.ScaleXProperty,Ease(.985,1,220));
   scale.BeginAnimation(ScaleTransform.ScaleYProperty,Ease(.985,1,220));
  }
- public static void Reveal(FrameworkElement item,bool horizontal=false,int direction=1){
+ public static void Reveal(FrameworkElement item,bool horizontal=false,int direction=1,bool replace=false){
   if(!On)return;
+  // 内容切换时保留可读的底色。连点筛选、切页时接着尚未结束的位移走。
+  double alpha=replace?.68:0,shift=horizontal?direction*5:6;
+  if(item.Opacity<1 && item.RenderTransform is TranslateTransform active){
+   alpha=item.Opacity;
+   shift=horizontal?active.X:active.Y;
+  }
   var move=new TranslateTransform();item.RenderTransform=move;
-  item.BeginAnimation(UIElement.OpacityProperty,Ease(0,1,140));
-  move.BeginAnimation(horizontal?TranslateTransform.XProperty:TranslateTransform.YProperty,Ease(horizontal?direction*10:10,0,185));
+  item.BeginAnimation(UIElement.OpacityProperty,new DoubleAnimation(alpha,1,TimeSpan.FromMilliseconds(replace?110:145)){
+   EasingFunction=new SineEase{EasingMode=EasingMode.EaseOut},FillBehavior=FillBehavior.Stop
+  });
+  move.BeginAnimation(horizontal?TranslateTransform.XProperty:TranslateTransform.YProperty,Glide(shift,0,replace?140:175));
  }
  public static void FadeIn(UIElement item,int delay,int duration){
     if(!On)return;
@@ -134,7 +146,7 @@ static class Motion {
  public static void Fade(UIElement item,double value,int ms){
     double old=item.Opacity;
     item.Opacity=value;
-    if(On)item.BeginAnimation(UIElement.OpacityProperty,Ease(old,value,ms));
+    item.BeginAnimation(UIElement.OpacityProperty,On && old!=value?Ease(old,value,ms):null);
  }
  public static void Soft(Border b,string color){
   var target=B(color).Color;
@@ -154,7 +166,7 @@ static class Motion {
   };
  }
  public static bool Entering;
- public static string Paper=>Dark?"#191A1D":"#F5F5F3";
+ public static string Paper=>Bg;
  // 按压从当前位置接续，松开或移出时恢复。
  public static void PressFeedback(Border target){
   var scale=new ScaleTransform();

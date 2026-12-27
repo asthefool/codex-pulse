@@ -8,7 +8,7 @@ class Panels(Preferences preferences, Action refresh, Action exit)
     public int Tab, Page, Days = 1;
     public string? Pin;
     public bool Anomalies, SaveFailed;
-    public bool Standalone, LocalOnly;
+    public bool Standalone, LocalOnly, Interactive;
     DispatcherOperation? tabSave;
     public Snapshot? Selected(Frame f) => Pin == null ? f.Current : f.All.FirstOrDefault(s => s.Info.Id == Pin);
     public void Navigate(int tab)
@@ -49,38 +49,38 @@ class Panels(Preferences preferences, Action refresh, Action exit)
     static string ToneFor(string key,double? n)=>StatusStrip.ColorFor(StatusStrip.Stage(key,n));
     FrameworkElement Overview(Snapshot s)
     {
-        Summary=new HoverSheet(true);
+        Summary=new HoverSheet(true,preferences.Layout);
         Summary.Refresh(s,Active(s));
         return Summary;
     }
     public FrameworkElement Preview(Snapshot? s,HoverSheet? old=null)
     {
         if(s==null)return Box(T("等待 Codex 打开本地会话",13,Muted),Surface,16,14,true);
-        var sheet=old is {Matching:true}?old:new HoverSheet();
+        var sheet=old?.Matches(preferences.Layout)==true?old:new HoverSheet(false,preferences.Layout);
         sheet.Refresh(s,Active(s));return sheet;
     }
-    public const double Width=680,Height=652;
+    public const double Width=644,Height=616;
     // 高度不足时先缩短表格视口。只在连最小布局也容纳不下时才让外层 Viewbox 缩放。
     internal static Size DashboardSize(double availableWidth,double availableHeight)=>
         new(Math.Clamp(availableWidth,604,Width),Math.Clamp(availableHeight,444,Height));
     // 滑块与文字分层，换页时从上次实际显示的位置接续。
     Action? selectTab;
     internal PanelSettings? Options;
+    PanelLayout renderedLayout=preferences.Layout;
     Snapshot? headerSession;
     string? headerPin,headerIssue;
     bool headerDark;
     FrameworkElement Navigation(){
-        var rail=Dark?"#282B30":"#EDEEF1";
         string[] icons=[
             "M1 8 H4 L6 2 L9 14 L11 8 H15",
-            "M2 2 H14 V14 H2 Z M2 6 H14 M6 6 V14",
+            "M3 2 H13 Q14.5 2 14.5 3.5 V12.5 Q14.5 14 13 14 H3 Q1.5 14 1.5 12.5 V3.5 Q1.5 2 3 2 M2 6 H14 M6 6 V14",
             "M1 14 H15 M4 11 V7 M8 11 V2 M12 11 V5",
-            "M2 2 H11 V10 H6 L3 13 V10 H2 Z M14 6 V13 H9",
+            "M3 2 H11 Q12 2 12 3 V9 Q12 10 11 10 H6 L3 13 V10 H2 Q1 10 1 9 V4 Q1 2 3 2 M15 6 V12 Q15 13 14 13 H9",
             "M2 4 H5 M9 4 H14 M2 12 H8 M12 12 H14 M5 4 A2 2 0 1 0 9 4 A2 2 0 1 0 5 4 M8 12 A2 2 0 1 0 12 12 A2 2 0 1 0 8 12"
         ];
         var nav=new System.Windows.Controls.Primitives.UniformGrid{Rows=1};
         var track=new System.Windows.Controls.Primitives.UniformGrid{Rows=1,IsHitTestVisible=false};
-        var mark=Plate(14);
+        var mark=Plate(15);
         var move=new TranslateTransform();
         var stretch=new ScaleTransform();
         mark.RenderTransformOrigin=new(.5,.5);
@@ -104,13 +104,10 @@ class Panels(Preferences preferences, Action refresh, Action exit)
         for(int i=0;i<Tabs.Length;i++){
             int j=i;
             bool active=i==Tab;
-            string ink=active?Accent:(Dark?"#B8B9BF":"#68696D");
+            string ink=active?Accent:Muted;
             track.Children.Add(active?mark:new Border());
-            var icon=new System.Windows.Shapes.Path{Data=Geometry.Parse(icons[i]),Width=16,Height=16,
-                Stroke=B(ink),StrokeThickness=1.45,StrokeLineJoin=PenLineJoin.Round,
-                StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round,
-                VerticalAlignment=VerticalAlignment.Center};
-            var label=T(Tabs[i],13,ink,active);
+            var icon=Icon(icons[i],ink);
+            var label=T(Tabs[i],13.5,ink,active);
             var tint=new SolidColorBrush(B(ink).Color);
             icon.Stroke=label.Foreground=tint;
             var row=Row(icon,Gap(6),label);row.HorizontalAlignment=HorizontalAlignment.Center;
@@ -118,7 +115,7 @@ class Panels(Preferences preferences, Action refresh, Action exit)
             Motion.PressFeedback(tab);
             System.Windows.Automation.AutomationProperties.SetName(tab,Tabs[i]);
             actions[j]=on=>{
-                Motion.Tint(tint,on?Accent:Dark?"#B8B9BF":"#68696D");
+                Motion.Tint(tint,on?Accent:Muted);
                 label.FontWeight=on?FontWeights.Bold:FontWeights.Normal;
                 if(on && tab.IsMouseOver)Motion.Soft(tab,"#00000000");
             };
@@ -148,17 +145,19 @@ class Panels(Preferences preferences, Action refresh, Action exit)
             tab.KeyDown+=(_,e)=>{if(e.Key is Key.Enter or Key.Space){e.Handled=true;if(Tab!=j)Navigate(j);}};
             nav.Children.Add(tab);
         }
-        return Box(new Grid{Height=29,Children={track,nav}},rail,2.5,17);
+        return Box(new Grid{Height=30,Children={track,nav}},Rail,3,18);
     }
     static readonly ControlTemplate ScrollTemplate=(ControlTemplate)Application.LoadComponent(
         new Uri("/CodexPulse;component/Scroll.xaml",UriKind.Relative));
-    public FrameworkElement Dashboard(Frame frame,bool slide=false,DockPanel? current=null)
+    bool resetCalls;
+    public FrameworkElement Dashboard(Frame frame,bool slide=false,DockPanel? current=null,bool reopening=false)
     {
         var s=Selected(frame);
         var dock=current??new DockPanel{Margin=new(10,8,10,10)};
         if(current==null || headerDark!=Dark){
             Summary=null;
             Options=null;
+            historyHost=null;
             historyValues.Clear();
             bands.Clear();
             HistoryChart=null;
@@ -180,31 +179,55 @@ class Panels(Preferences preferences, Action refresh, Action exit)
             headerDark=Dark;
             headerIssue=frame.Issue;
             dock.Background=B(Motion.Paper);
-            var top=Stack(Header(s),Gap(5),Navigation(),Gap(9));
+            var top=Stack(Header(s),Gap(6),Navigation(),Gap(CardGap));
             if (frame.Issue != "") { top.Children.Add(T(frame.Issue, 12, Amber)); top.Children.Add(Gap()); }
             DockPanel.SetDock(top,Dock.Top);
             dock.Children.Insert(0,top);
         }
         var pages=Pages(dock);
         pages.SetTheme(Dark);
+        // 结构编辑期间仍保留设置面板和未受影响页的阅读位置、筛选与曲线指针。
+        if(renderedLayout!=preferences.Layout){
+            for(int i=0;i<4;i++){
+                if(renderedLayout.SamePage(preferences.Layout,i))continue;
+                pages.Discard(i);
+                if(i==0)Summary=null;
+                if(i==2){historyHost=null;HistoryChart=null;reportRevision++;}
+            }
+            renderedLayout=preferences.Layout;
+        }
+        if(Interactive && Tab!=2 && (current==null || reopening))PrepareReport(frame);
+        if(reopening){
+            resetCalls=true;
+            if(!pages.Matches(2,frame) && (historyHost?.Tag is not UsageReport saved || !saved.Matches(frame,Days,DateTime.Now))){
+                historyHost=null;
+                pages.Discard(2);
+            }
+        }
         // 同一会话的概览原位刷新，保留曲线指针、滚动位置和读数动画。
         if(Tab==0 && s!=null && Summary is {Matching:true} summary && pages.CanShow(Tab,s)){
             summary.Refresh(s,Active(s));
             pages.Updated(Tab,frame,s);
         }else if(Tab==1 && s!=null && pages.CanShow(Tab,s) && pages.Body(Tab) is CallTable table){
-            Page=table.Update(s,Anomalies,Page,slide,frame:frame);
+            if(resetCalls)table.Reopen();
+            Page=table.Update(s,Anomalies,Page,slide || reopening,frame:frame);
+            pages.Updated(Tab,frame,s);
+        }else if(Tab==2 && historyHost!=null && pages.Body(Tab) is WheelScroll history){
+            UpdateHistory(frame,historyHost,history);
             pages.Updated(Tab,frame,s);
         }else if(Tab==3 && pages.Body(Tab) is SessionList sessions){
-            sessions.Update(frame,Pin,slide);
+            sessions.Update(frame,Pin,slide || reopening);
             pages.Updated(Tab,frame,s);
         }else if(Tab==4 && Options!=null && pages.Has(4)){
             Options.Update(frame.Current,Active(frame.Current),SaveFailed,priorTheme);
             priorTheme=double.NaN;
             pages.Updated(Tab,frame,s);
-        }else if(!slide || !pages.CanShow(Tab,s)){
-            pages.Replace(Tab,BuildPage(Tab,frame,s,slide || current==null),frame,s);
+        }else if(!pages.CanShow(Tab,s) || !slide && !reopening){
+            pages.Replace(Tab,BuildPage(Tab,frame,s,slide || reopening || current==null),frame,s);
         }
-        pages.Show(Tab,slide);
+        if(Tab==1)resetCalls=false;
+        pages.Show(Tab,slide,reopening);
+        if(Interactive && Tab!=2 && !pages.Has(2) && (current==null || reopening))ScheduleHistory(dock,frame);
         return dock;
     }
 
@@ -212,19 +235,23 @@ class Panels(Preferences preferences, Action refresh, Action exit)
     {
         headerSession=s;
         headerPin=Pin;
-        var close=Btn(Standalone?"关闭窗口":"收起面板",Collapse,false,null,"#00000000",Hover);
-        close.ToolTip=Standalone?"关闭窗口":"收起面板";close.Width=close.Height=23;close.Padding=new(0);
-        close.Child=new System.Windows.Shapes.Path{Data=Geometry.Parse("M2 2 L10 10 M10 2 L2 10"),Stroke=B(Muted),
-            StrokeThickness=1.5,StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round,
-            Width=12,Height=12,VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Center};
-        var title=T(s?.Info.Name??"Codex Pulse",14,Ink,false,s?.Info.Name);
-        title.FontWeight=FontWeights.Medium;
-        var model=T(Model(s),12.5,Muted,false,Model(s));model.MaxWidth=180;
+        var close=Btn("收起面板",Collapse,false,null,Hover,Line);
+        close.ToolTip="收起面板";close.Width=close.Height=28;close.Padding=new(0);
+        close.Child=Icon("M4 4 L12 12 M12 4 L4 12",Muted);
+        var name=string.IsNullOrWhiteSpace(s?.Info.Name)?"Codex Pulse":s.Info.Name;
+        var title=Btn("选择会话",()=>Navigate(3));
+        title.Child=Pair(T(name,14,Ink),Icon("M4 6 L8 10 12 6",Muted));
+        title.ToolTip=name+" · 选择会话";
+        title.Padding=new(8,0,5,0);
+        var model=ModelLabel(Model(s),12.5,Muted);model.MaxWidth=169;
         if(s==null)model.Visibility=Visibility.Collapsed;
-        var state=Pin==null?(FrameworkElement)T(LocalOnly?"本地记录":Status(s),12,s?.Busy==true?Teal:Muted):
-            Btn(LocalOnly?"返回会话列表":"回到当前会话",()=>{Pin=null;Navigate(LocalOnly?3:0);});
-        var light=new Border{Background=B(s?.Busy==true?(Dark?"#51D79A":"#17AD70"):Slate),Width=6,Height=6,CornerRadius=new(3)};
-        var badge=Box(Pin==null?Row(light,Gap(6),state):state,s?.Busy==true?(Dark?"#153B32":"#E4F7EE"):Motion.Paper,0,8);
+        bool active=s?.Busy==true;
+        var state=Pin==null?(FrameworkElement)T(LocalOnly?"本地记录":Status(s),12,active?Teal:Muted,active):
+            Btn(LocalOnly?"返回会话列表":"回到当前会话",()=>{Pin=null;Navigate(LocalOnly?3:0);},true);
+        FrameworkElement light=active?Icon("M1 8 H4 L6 3 L9 13 L11 8 H15",Teal):
+            new Border{Background=B(Slate),Width=6,Height=6,CornerRadius=new(3)};
+        var badge=Box(Pin==null?Row(light,Gap(5),state):state,active?(Dark?"#183D30":"#DEF6E9"):Hover,0,8);
+        badge.VerticalAlignment=VerticalAlignment.Center;
         badge.Padding=Pin==null?new(8,3,8,3):new(0);
         var header=Pair(title,Standalone ? Row(Gap(8),model,Gap(9),badge) :
             Row(Gap(8),model,Gap(9),badge,Gap(6),close));
@@ -232,7 +259,7 @@ class Panels(Preferences preferences, Action refresh, Action exit)
             status.Text="进行中  "+(DateTime.Now-start).ToString(@"hh\:mm\:ss");
             status.ToolTip="本轮已记录工具耗时 "+Sec(s.Tools);
         }
-        var head=Box(header,Motion.Paper,0);head.Padding=new(8,2,4,3);
+        var head=Sheet(header,0);head.Padding=new(5,4,6,4);head.Height=36;
         return head;
     }
 
@@ -264,7 +291,7 @@ class Panels(Preferences preferences, Action refresh, Action exit)
             HistoryChart=null;
         }
         UIElement? body=tab switch {
-            2=>History(frame),
+            2=>historyHost=new Border(),
             3=>null,
             4=>Settings(frame.Current),
             _ when s==null=>EmptyOverview(),
@@ -273,31 +300,50 @@ class Panels(Preferences preferences, Action refresh, Action exit)
         };
         bool grouped=tab is 0 or 2 or 4 || tab==1 && s==null;
         var scroll=new WheelScroll{
-            Content=body,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
+            VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,Margin=new(0,0,-8,0),
             Padding=new(0,0,8,1),Focusable=false,Template=ScrollTemplate,
             Background=B(grouped?Motion.Paper:Surface)
         };
         Border well;
         if(tab==1 && s!=null){
-            var table=new CallTable(scroll,(filter,page)=>{Anomalies=filter;Page=page;});
+            var table=new CallTable(scroll,(filter,page)=>{Anomalies=filter;Page=page;},preferences.Layout);
             int number=table.Update(s,Anomalies,Tab==1?Page:0,true,frame:frame);
             if(Tab==1)Page=number;
             well=Box(table,Motion.Paper,0,10);
         }else if(tab==3){
-            var sessions=new SessionList(scroll,id=>{Pin=id;Navigate(0);},LocalOnly);
+            var sessions=new SessionList(scroll,id=>{Pin=id;Navigate(0);},LocalOnly,preferences.Layout);
             sessions.Update(frame,Pin,true);
             well=Box(sessions,Motion.Paper,0,10);
         }else well=Box(scroll,Motion.Paper,0,10);
         // 只放大滚动内容。滚动条与导航共用宿主坐标，避免高 DPI 下外侧拖动区被裁掉。
         if(body is FrameworkElement content)content.LayoutTransform=new ScaleTransform(1.12,1.12);
         scroll.Attach(well);
-        well.Loaded+=(_,_)=>{
-            if(well.CacheMode==null && VisualTreeHelper.GetDpi(well).DpiScaleX<1.75 && RenderCapability.Tier>0)
-                // 明细的汉字和数字对齐物理像素。二倍缓存再缩小会把“查看”的横画合在一起。
-                well.CacheMode=new BitmapCache{RenderAtScale=tab==1?1:2,SnapsToDevicePixels=false};
-        };
+        if(tab==2)UpdateHistory(frame,historyHost!,scroll);
+        if(tab is 0 or 2 && body is FrameworkElement report){
+            scroll.SetReport(report);
+            return well;
+        }
+        if(body!=null)scroll.Content=body;
+        // 静止页直接绘制文字。整页位图在 125% 等缩放下会让表格被二次采样。
         return well;
+    }
+
+    // 面板展开动画结束后优先排第一屏。只用现有快照，不提前读取历史文件。
+    DispatcherTimer? warmHistory;
+    void ScheduleHistory(DockPanel dock,Frame frame)
+    {
+        warmHistory?.Stop();
+        warmHistory=new DispatcherTimer(TimeSpan.FromMilliseconds(260),DispatcherPriority.ApplicationIdle,(sender,_)=>{
+            ((DispatcherTimer)sender!).Stop();
+            if(sender!=warmHistory)return;
+            warmHistory=null;
+            var pages=Pages(dock);
+            if(Tab==2 || pages.Has(2) || !dock.IsLoaded || !dock.IsVisible ||
+               pages.Viewer is WheelScroll {Moving:true} || Mouse.LeftButton==MouseButtonState.Pressed)return;
+            var selected=Selected(frame);
+            pages.Replace(2,BuildPage(2,frame,selected,true),frame,selected);
+        },dock.Dispatcher);
     }
 
     // 空闲时只准备还没打开的标签。历史索引仍由实际选中的标签控制。
@@ -316,7 +362,7 @@ class Panels(Preferences preferences, Action refresh, Action exit)
     public static ScrollViewer Viewer(FrameworkElement root)=>Pages(root).Viewer;
     static Border Section(UIElement content,double vertical=8){
         var panel=Sheet(content,0);
-        panel.Padding=new(14,vertical,14,vertical);
+        panel.Padding=new(Inset,vertical,Inset,vertical);
         return panel;
     }
     readonly Dictionary<string,string> historyValues=[];
@@ -352,37 +398,127 @@ class Panels(Preferences preferences, Action refresh, Action exit)
     {
         historyValues.TryGetValue(key,out var previous);
         historyValues[key]=value;
-        var number=T(value,size,color);
-        number.FontFamily=StatusStrip.Face;
-        number.FontWeight=FontWeights.SemiBold;
-        return new RollingValue(number,previous);
+        return new RollingValue(T(value,size,color,true),previous);
     }
 
-    FrameworkElement History(Frame f)
+    Border? historyHost;
+    Frame? requested;
+    int requestedDays;
+    Task<UsageReport>? reportTask;
+    int reportRevision;
+    internal bool ReportExpired=>Tab==2 && historyHost?.Tag is UsageReport old && old.Expired(DateTime.Now)
+        && reportTask is not {IsCompleted:false};
+    Task<UsageReport> PrepareReport(Frame frame)
     {
-        var now = DateTime.Now;
-        var since = now.Date.AddDays(1 - Days);
-        var a = f.All.SelectMany(s => s.Calls.Where(c => c.At >= since && c.At <= now).Select(c => (c, s.Info))).DistinctBy(x => x.c.Response.StartsWith("legacy-") ? x.c.At.Ticks.ToString() + x.c.Response : x.c.Response).ToArray();
+        var now=DateTime.Now;
+        if(reportTask is {IsCompletedSuccessfully:true} ready && ready.Result.Matches(frame,Days,now))return ready;
+        if(requestedDays==Days && ReferenceEquals(requested,frame) && reportTask is {IsCompleted:false} running)return running;
+        requested=frame;
+        int days=requestedDays=Days;
+        return reportTask=Task.Run(()=>new UsageReport(frame,days,now));
+    }
+
+    // 视口在实时更新中保持不变。慢任务只能提交给发起它的页面和时间范围。
+    void UpdateHistory(Frame frame,Border host,WheelScroll scroll)
+    {
+        int revision=++reportRevision;
+        if(host.Tag is UsageReport previous && previous.Matches(frame,Days,DateTime.Now)){
+            priorRange=double.NaN;
+            return;
+        }
+        if(!Interactive){
+            Apply(new UsageReport(frame,Days,DateTime.Now));
+            return;
+        }
+        var task=PrepareReport(frame);
+        if(host.Child==null){
+            var note=T("正在汇总本机记录…",12,Muted);
+            note.Margin=new(15,12,15,12);
+            host.Child=note;
+        }
+        if(task.IsCompletedSuccessfully && host.Tag==null && !scroll.IsLoaded)Apply(task.Result);
+        else _=Complete();
+        async Task Complete(){
+            UsageReport report;
+            try{report=await task.ConfigureAwait(false);}
+            catch(Exception ex){
+                await host.Dispatcher.InvokeAsync(()=>{
+                    if(historyHost!=host || revision!=reportRevision)return;
+                    host.Tag=null;
+                    host.Child=T("用量汇总失败，切换标签后可重试。",12,Amber,false,ex.Message);
+                });
+                return;
+            }
+            await host.Dispatcher.InvokeAsync(()=>{
+                if(historyHost!=host || revision!=reportRevision)return;
+                scroll.WhenStill(()=>{
+                    if(historyHost!=host || revision!=reportRevision || Days!=report.Days)return;
+                    if(report.Expired(DateTime.Now))UpdateHistory(frame,host,scroll);
+                    else Apply(report);
+                });
+            },DispatcherPriority.Background);
+        }
+        void Apply(UsageReport report){
+            var first=host.Tag==null;
+            host.Tag=report;
+            host.Child=History(frame,report,first && Interactive);
+        }
+    }
+
+    FrameworkElement History(Frame f,UsageReport report,bool lazy)
+    {
+        var since=report.Since;
+        var now=since.AddDays(report.Days-1);
         int[] periods=[1,7,14,30];
         int period=Array.IndexOf(periods,Days);
         var range=Segments(["今天","近 7 天","近 14 天","近 30 天"],period,(i,start)=>{
             priorRange=start;
             Days=periods[i];
             refresh();
-        },priorRange);
+        },priorRange,current:()=>Array.IndexOf(periods,Days));
         bool rangeChanged=double.IsFinite(priorRange);
         priorRange=double.NaN;
         int skipped=f.All.Sum(s=>s.Skipped);
-        var date=T(Days==1?$"{since:M月d日}":$"{since:MM/dd} – {now:MM/dd}",12,Ink,true);
+        var date=T(Days==1?$"{since:M月d日}":$"{since:MM/dd} – {now:MM/dd}",12,Ink);
         string read=f.HistoryReady || f.All.Length>=f.Indexed?$"本地 {f.All.Length} 个会话":$"读取中 {f.All.Length}/{f.Indexed}";
-        var scope=T(read,11,skipped>0?Amber:Muted);
+        var scope=T(read,11,skipped>0?Amber:Secondary);
         if(skipped>0)scope.Text+=$" · 跳过 {skipped}";
         var heading=Pair(Cells((0,date),(8,Gap(1)),(-1,scope)),range);
         scope.ToolTip=$"本机所有账号 · 已读取 {f.All.Length} / {f.Indexed} 份记录，跳过 {skipped} 条异常记录"+
             (f.MissingFiles>0?$"\n索引中的 {f.MissingFiles} 份文件在本机不可用，未计入统计。":"");
-        var usage=Usage.Sum(a.Select(x=>x.c.U));
+        // 时间范围始终可达。概况被隐藏或移到下方时，将范围控件单独置顶。
+        var layout=preferences.Layout;
+        var sections=layout.Visible("usage");
+        var body=Stack();
+        UsageTrend? trend=null;
+        if(sections[0]!="totals")body.Children.Add(Section(heading,7));
+        foreach(string key in sections){
+            if(body.Children.Count>0)body.Children.Add(Gap(CardGap));
+            FrameworkElement Build()=>key switch{
+                "totals"=>HistoryTotals(report,layout,sections[0]=="totals"?heading:null),
+                "trend"=>Section(trend=new UsageTrend(report.Buckets,Days==1,HistoryChart,rangeChanged),9),
+                "rank"=>Rankings(report),
+                "heat"=>HourlyUsage(report),
+                _=>Performance(report)
+            };
+            // 异步构建首屏以下的大表格。用占位保留用户顺序，切换范围或布局后放弃旧结果。
+            if(lazy && body.Children.Count>=4 && key is "rank" or "heat" or "performance"){
+                var host=new Border();
+                body.Children.Add(host);
+                body.Dispatcher.InvokeAsync(()=>{
+                    if(historyHost?.Tag==report)host.Child=Build();
+                },DispatcherPriority.Background);
+            }else body.Children.Add(Build());
+        }
+        HistoryChart=trend?.Chart;
+        return trend==null?body:new Grid{Children={body,trend.Details}};
+    }
+
+    FrameworkElement HistoryTotals(UsageReport report,PanelLayout layout,Grid? heading)
+    {
+        var usage=report.Tokens;
         long input=usage.Input,cached=usage.Cached,output=usage.Output,total=usage.Total;
-        var distribution=new Grid{Height=5};
+        var distribution=new Grid{Height=5.5};
         FrameworkElement Slice(string label,long count,string shade){
             if(count>0){
                 distribution.ColumnDefinitions.Add(new(){Width=new(count,GridUnitType.Star)});
@@ -391,68 +527,82 @@ class Panels(Preferences preferences, Action refresh, Action exit)
             }
             var ratio=T(P(input+output>0?100d*count/(input+output):-1),11,Muted);
             ratio.VerticalAlignment=VerticalAlignment.Bottom;ratio.Margin=new(0,0,0,2);
-            return Stack(Row(UsageTrend.Dot(shade),Gap(5),T(label,12,Muted)),Gap(4),
-                Row(Statistic(label,K(count),17,Ink),Gap(5),ratio));
+            return Stack(Row(UsageTrend.Dot(shade),Gap(5),T(label,12,Muted)),Gap(3),
+                Row(Statistic(label,K(count),18,Ink),Gap(5),ratio));
         }
         var freshSlice=usage.CacheKnown?Slice("新输入",input-cached,UsageTrend.Fresh):Slice("总输入",input,Slate);
         var cacheSlice=usage.CacheKnown?Slice("缓存读取",cached,UsageTrend.Cache):
-            Stack(Row(UsageTrend.Dot(UsageTrend.Cache),Gap(5),T("缓存读取",12,Muted)),Gap(4),T("—",17,Muted));
+            Stack(Row(UsageTrend.Dot(UsageTrend.Cache),Gap(5),T("缓存读取",12,Muted)),Gap(3),T("—",17,Muted));
         if(!usage.CacheKnown)cacheSlice.ToolTip="部分调用缺少有效缓存用量，无法拆分新输入和缓存。";
         var outputSlice=Slice("输出用量",output,UsageTrend.Output);
         outputSlice.ToolTip=usage.Reasoning is long thought?$"含推理 {thought:N0} Token":"部分调用缺少推理用量，显示总输出。";
-        var slices=Tri(freshSlice,cacheSlice,outputSlice);
-        FillDistribution(distribution);
-        var cost=UsageCost.Sum(a.Select(x=>x.c));
-        var estimate=Stat(cost.Partial?$"预估费用 · {cost.Missing:N0} 次未计价":"预估费用",
-            Statistic("cost",cost.Dollars,18,UsageTrend.Cache),cost.Yuan);
-        estimate.ToolTip=cost.Explanation;
-        var headline=Tri(
-            Stat("总 Token",Statistic("total",K(total),18,Ink),$"{a.Length:N0} 次"),
-            estimate,
-            Stat("缓存命中率",Statistic("hit",P(usage.Hit),18,UsageTrend.Cache),usage.CacheKnown?$"命中 {K(cached)}":"缓存记录不全"));
-        var totals=Stack(heading,Gap(9),headline,Gap(10),slices,Gap(9),distribution);
-        var buckets=UsageBucket.Build(a.Select(x=>x.c),since,Days,now);
-        var trend=new UsageTrend(buckets,Days==1,HistoryChart,rangeChanged);
-        HistoryChart=trend.Chart;
-        var body=Stack(Section(totals,11),Gap(8),Section(trend,11),Gap(8),Rankings(a),Gap(8));
-        var bins = a.GroupBy(x => (x.c.At.Date, x.c.At.Hour)).ToDictionary(g => g.Key, g => g.Sum(x => x.c.U.Total));
-        var max = Math.Max(1, bins.Values.DefaultIfEmpty().Max());
-        var heatColor=B(Dark?"#77B4FF":"#337BE0");
+        var slices=new System.Windows.Controls.Primitives.UniformGrid{Rows=1,Children={freshSlice,cacheSlice,outputSlice}};
+        var cost=report.Cost;
+        var headline=new System.Windows.Controls.Primitives.UniformGrid{Rows=1};
+        foreach(string id in layout.Visible("headline")){
+            var stat=id switch{
+                "total"=>Stat("总 Token",Statistic(id,K(total),19,Ink),$"{report.Count:N0} 次"),
+                "cost"=>Stat(cost.Partial?$"预估费用 · {cost.Missing:N0} 次未计价":"预估费用",
+                    Statistic(id,cost.Dollars,19,Accent),cost.Yuan),
+                _=>Stat("缓存命中率",Statistic(id,P(usage.Hit),19,Accent),
+                    usage.CacheKnown?$"命中 {K(cached)}":"缓存记录不全",UsageTrend.Cache)
+            };
+            if(id=="cost")stat.ToolTip=cost.Explanation;
+            headline.Children.Add(stat);
+        }
+        var totals=heading==null?Stack(headline):Stack(heading,Gap(8),headline);
+        if(layout.Shows("distribution","numbers")){
+            totals.Children.Add(Gap(9));totals.Children.Add(slices);
+        }
+        if(layout.Shows("distribution","bar")){
+            FillDistribution(distribution);
+            totals.Children.Add(Gap(8));totals.Children.Add(distribution);
+        }
+        return Section(totals,9);
+    }
+    static Border HourlyUsage(UsageReport report)
+    {
+        var heatColor=B(UsageTrend.Cache);
+        // 同一透明度复用画刷。逐格 PushOpacity 会在重绘缓存时反复合成整层，30 天有 720 格。
+        var colors=new Brush?[256];
+        Brush Heat(long value){
+            int alpha=value<=0?0:(int)Math.Round(51+204*Math.Sqrt((double)value/report.Peak));
+            if(colors[alpha] is {} cached)return cached;
+            var brush=(alpha==0?B(Line):heatColor).Clone();
+            brush.Opacity=alpha==0?.7:alpha/255d;
+            brush.Freeze();
+            return colors[alpha]=brush;
+        }
         var legend=Row(T("本地时间     少",11,Muted),Gap(4));
         foreach(double intensity in new[]{.12,.30,.5,.75,1})
             legend.Children.Add(new Border{Width=9,Height=9,CornerRadius=new(2),Background=heatColor,Opacity=intensity,Margin=new(1.5,0,1.5,0)});
         legend.Children.Add(T(" 多",11,Muted));
-        var heat=Stack(Pair(H("每小时用量"),legend),Gap(12));
+        var heat=Stack(Pair(SectionHeading("M2 4 H14 V14 H2 Z M2 7 H14 M5 2 V5 M11 2 V5","每小时用量"),legend),Gap(12));
+        WheelScroll.PauseHover(heat);
         var hours=Enumerable.Range(0,8).Select(i=>(-1d,(UIElement)T((i*3).ToString("00"),10,Muted))).ToArray();
         heat.Children.Add(Cells((55,Gap(1)),(-1,Cells(hours))));
-        for(int i=0;i<Days;i++){
-            DateTime day=since.AddDays(i);
-            var counts=Enumerable.Range(0,24).Select(hour=>bins.GetValueOrDefault((day,hour))).ToArray();
-            var band=new HourlyBand(day,counts,max,heatColor);
+        for(int i=0;i<report.Days;i++){
+            DateTime day=report.Since.AddDays(i);
+            var band=new HourlyBand(day,report.Hours[i],Heat);
             heat.Children.Add(Cells((55,T(day.ToString("MM/dd"),12,Muted)),(-1,band)));
         }
-        body.Children.Add(Section(heat,12));body.Children.Add(Gap(8));
-        var perf = Stack(H("模型表现"), Gap(5), T("仅统计整轮使用同一模型和档位的已完成轮次，含工具和等待时间。", 12, Muted), Gap());
-        var samples = f.All.SelectMany(s =>
-        {
-            var groups = s.Calls.GroupBy(c => c.Turn).ToDictionary(g => g.Key, g => g.Select(c => c.Profile).Distinct().ToArray());
-            return s.Turns.Where(t => t.At >= since && t.At <= now && t.Duration > 0 && groups.GetValueOrDefault(t.Id)?.Length == 1).Select(t => (model: groups[t.Id][0], t));
-        });
-        Grid PerfRow(string a,string b,string c,string d,double? rate=null,long? ms=null)=>Cells((-1,T(a,12)),(58,T(b,12,Muted)),(103,T(c,12,ToneFor("速度",rate))),(132,T(d,12,ToneFor("首字",ms/1000d))));
+        return Section(heat,12);
+    }
+    static Border Performance(UsageReport report)
+    {
+        var perf = Stack(SectionHeading("M1 8 H4 L6 2 L9 14 L11 8 H15","模型表现"), Gap(5), T("仅统计整轮使用同一模型和档位的已完成轮次，含工具和等待时间。", 12, Muted), Gap());
+        Grid PerfRow(string a,string b,string c,string d,double? rate=null,long? ms=null)=>Cells((-1,ModelLabel(a,12)),(8,Gap(1)),(58,T(b,12,Muted)),(103,T(c,12,ToneFor("速度",rate))),(132,T(d,12,ToneFor("首字",ms/1000d))));
         perf.Children.Add(PerfRow("模型 / 思考档位", "轮次", "轮均 t/s", "首字延迟中位数"));
-        foreach (var g in samples.GroupBy(x => x.model).OrderByDescending(g => g.Count()))
+        foreach (var g in report.Models)
         {
-            var times = g.Select(x => x.t.Ttft).Where(x => x >= 0).Order().ToArray();
-            long med = times.Length == 0 ? -1 : (times[times.Length / 2] + times[(times.Length - 1) / 2]) / 2;
             perf.Children.Add(Gap(6));
-            double rate=1000d*g.Sum(x=>x.t.Output)/g.Sum(x=>x.t.Duration);
-            perf.Children.Add(PerfRow(ProfileName(g.Key),g.Count().ToString(),Rate(rate),StatusStrip.FirstToken(med),rate,med));
+            perf.Children.Add(PerfRow(ProfileName(g.Profile),g.Count.ToString(),Rate(g.Speed),
+                StatusStrip.FirstToken(g.Median),g.Speed,g.Median));
         }
-        body.Children.Add(Section(perf));
-        return new Grid { Children={body, trend.Details} };
+        return Section(perf,12);
     }
     int rankGroup=1,rankMetric;
-    FrameworkElement Rankings((Call c, Meta Info)[] rows)
+    FrameworkElement Rankings(UsageReport report)
     {
         var panel=new StackPanel();
         var list=new Border();
@@ -460,13 +610,7 @@ class Panels(Preferences preferences, Action refresh, Action exit)
         var metricPicker=new Border();
         void Render(bool animate)
         {
-            var groups=rows.GroupBy(x=>rankGroup switch {
-                0=>x.c.Profile with{Effort=""}, 1=>x.c.Profile,
-                _=>new ModelProfile(rankGroup==2?x.Info.Project:x.Info.Id,"")
-            }).Select(g=>(
-                Name:rankGroup switch{0=>ModelName(g.Key.Model),1=>ProfileName(g.Key),2=>g.Key.Model,_=>g.First().Info.Name},
-                Tokens:g.Sum(x=>x.c.U.Total),Calls:g.Count(),Cost:UsageCost.Sum(g.Select(x=>x.c))
-            )).ToArray();
+            var groups=report.Ranks[rankGroup];
             var ranked=groups.Select(g=>(g.Name,g.Tokens,g.Calls,g.Cost,
                 Value:rankMetric switch{0=>g.Tokens,1=>g.Calls,_=>g.Cost.Usd}));
             var ordered=ranked.OrderByDescending(g=>g.Value).ThenByDescending(g=>g.Tokens).ToArray();
@@ -474,7 +618,8 @@ class Panels(Preferences preferences, Action refresh, Action exit)
             var content=Stack();
             foreach(var item in ordered.Take(8)){
                 double share=sum>0?(double)(item.Value/sum):0;
-                var name=T(string.IsNullOrWhiteSpace(item.Name)?"未命名":item.Name,12,Ink,true,item.Name);
+                var name=rankGroup==1?ModelLabel(item.Name,12,Ink,true):
+                    T(string.IsNullOrWhiteSpace(item.Name)?"未命名":item.Name,12,Ink,true,item.Name);
                 var badge=Box(T(rankMetric==2 && item.Cost.Priced==0?"—":P(share*100),11,Accent,true),SelectedFill,0,5);
                 badge.Padding=new(5,2,5,2);
                 var tokens=T(K(item.Tokens),12,rankMetric==0?Ink:Muted,rankMetric==0);
@@ -505,21 +650,17 @@ class Panels(Preferences preferences, Action refresh, Action exit)
         Group(double.NaN);Metric(double.NaN);Render(false);
         panel.Children.Add(Pair(Row(H("排行"),Gap(10),groupPicker),metricPicker));
         panel.Children.Add(list);
-        return Section(panel,11);
+        return Section(panel,9);
     }
 
     // 按天绘制，避免点选 30 天时同步构造 720 个独立控件。
     sealed class HourlyBand : FrameworkElement
     {
-        readonly long[] counts;
-        readonly long max;
-        readonly Brush ink;
+        readonly Brush[] colors;
 
-        public HourlyBand(DateTime day,long[] counts,long max,Brush ink)
+        public HourlyBand(DateTime day,long[] counts,Converter<long,Brush> heat)
         {
-            this.counts=counts;
-            this.max=max;
-            this.ink=ink;
+            colors=Array.ConvertAll(counts,heat);
             Height=17;
             var detail=new ToolTip();
             ToolTip=detail;
@@ -537,11 +678,8 @@ class Panels(Preferences preferences, Action refresh, Action exit)
             double width=ActualWidth/24;
             dc.DrawRectangle(Brushes.Transparent,null,new Rect(RenderSize));
             for(int i=0;i<24;i++){
-                long v=counts[i];
-                dc.PushOpacity(v>0?.2+.8*Math.Sqrt((double)v/max):.7);
-                dc.DrawRoundedRectangle(v==0?B(Line):ink,null,
+                dc.DrawRoundedRectangle(colors[i],null,
                     new Rect(width*i+1.5,1.5,Math.Max(0,width-3),14),3,3);
-                dc.Pop();
             }
         }
     }

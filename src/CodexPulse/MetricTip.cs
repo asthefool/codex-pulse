@@ -23,7 +23,7 @@ sealed class MetricTip : Border
     };
     Call? last;
     long window=-1;
-    public MetricTip(string key){
+    public MetricTip(string key,PanelLayout? layout=null){
         Key=key;
         bool context=key=="上下文";
         Width=context?328:228;
@@ -38,13 +38,14 @@ sealed class MetricTip : Border
             Padding=new(12,9,12,8);
             CornerRadius=new(10);
             title.FontSize=13.2;title.FontWeight=FontWeights.Bold;title.Foreground=B(MainInk);
-            note.FontSize=13;note.Foreground=B(Dark?LabelInk:"#53535D");note.LayoutTransform=new ScaleTransform(1.075,1);
+            note.FontSize=13;note.Foreground=B(Dark?LabelInk:"#53535D");
             note.FontFamily=new FontFamily("Segoe UI");note.FontWeight=FontWeights.SemiBold;
             TextOptions.SetTextFormattingMode(note,TextFormattingMode.Ideal);
             estimate.Margin=new(6,0,0,0);
             var header=Pair(Row(Layers(),Gap(6),title,estimate),note);
             track.Height=6.4;track.Background=Brushes.Transparent;
-            Child=Stack(header,Gap(8),track,Gap(7),rows);
+            Child=layout?.Shows("tips","legend")==false
+                ?Stack(header,Gap(8),track):Stack(header,Gap(8),track,Gap(7),rows);
         }else{
             CornerRadius=new(10);
             Padding=new(11.5,8,11.5,8);
@@ -58,17 +59,18 @@ sealed class MetricTip : Border
                 TextOptions.SetTextFormattingMode(label,TextFormattingMode.Ideal);
             }
             note.FontSize=11.6;note.Foreground=unit.Foreground=B(Dark?"#B8BBC6":"#747682");
-            note.LayoutTransform=new ScaleTransform(1.075,1);
             value.FontFamily=new FontFamily("Segoe UI Black, Segoe UI");
             value.FontSize=18;value.FontWeight=FontWeights.Black;
-            value.LayoutTransform=new ScaleTransform(1.065,1);
             unit.Text=key=="速度"?"tok/s":"s";
             unit.Margin=new(2.5,0,10,3.5);
-            unit.LayoutTransform=new ScaleTransform(1.055,1);
             value.VerticalAlignment=unit.VerticalAlignment=VerticalAlignment.Bottom;
             var top=Pair(title,note);top.VerticalAlignment=VerticalAlignment.Top;
             var reading=new Viewbox{Child=Row(value,unit),MaxWidth=101,StretchDirection=StretchDirection.DownOnly,VerticalAlignment=VerticalAlignment.Bottom};
             var bottom=Cells((0,reading),(-1,graph));bottom.VerticalAlignment=VerticalAlignment.Bottom;
+            if(layout?.Shows("tips",key=="速度"?"speed":"ttft")==false){
+                graph.Visibility=Visibility.Collapsed;
+                Height=68;
+            }
             Child=new Grid{Children={top,bottom}};
         }
     }
@@ -132,9 +134,8 @@ sealed class MetricTip : Border
             var caption=T(name switch{"系统提示词（可见）"=>"系统提示词","其他 / 无法归类"=>"其他",_=>name},columns?12.5:12.4,LabelInk);
             TextOptions.SetTextFormattingMode(caption,TextFormattingMode.Ideal);
             var number=T(K(count),columns?13:13.4,MainInk);
-            number.FontFamily=columns?StatusStrip.Face:new FontFamily("Segoe UI");
-            number.FontWeight=columns?FontWeights.Medium:FontWeights.Bold;
-            if(!columns)number.LayoutTransform=new ScaleTransform(1.07,1);
+            number.FontFamily=ReadingFace;
+            number.FontWeight=columns?FontWeights.SemiBold:FontWeights.Bold;
             TextOptions.SetTextFormattingMode(number,TextFormattingMode.Ideal);
             var mark=new Border{Width=7.2,Height=7.2,CornerRadius=new(columns?3.6:1),Background=B(name=="剩余可用"&&!Dark?"#C8C8CC":tint)};
             var item=Pair(Row(mark,Gap(5.6),caption),number);

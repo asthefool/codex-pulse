@@ -14,6 +14,10 @@ sealed class CallIndex
     public readonly Dictionary<string,string> Labels=[];
     public readonly Dictionary<string,string> Names=[];
     public readonly CallStep[] Steps;
+    // 采集线程只在内容变化时替换数组和计时字典。正文、额度和最近活动不参与步骤排序。
+    readonly record struct Input(Meta Info,Call[] Calls,Turn[] Turns,DateTime? Started,bool Busy);
+    readonly Input[] inputs;
+    readonly IReadOnlyDictionary<string,RequestSample>? timings;
     public static HashSet<string> Family(IEnumerable<Meta> catalog,string root)
     {
         var found=new HashSet<string>();
@@ -25,14 +29,22 @@ sealed class CallIndex
             foreach(var child in children[id])if(found.Add(child))queue.Enqueue(child);
         return found;
     }
-    public CallIndex(Snapshot root,Frame? frame)
+    static IEnumerable<Input> Inputs(Snapshot root,Frame? frame)
     {
         var all=frame?.All??[root];
         var ids=Family(all.Select(x=>x.Info),root.Info.Id);
-        var sources=all.Where(x=>ids.Contains(x.Info.Id) && x.Info.Id!=root.Info.Id)
-            .DistinctBy(x=>x.Info.Id).OrderBy(x=>x.Info.Id,StringComparer.Ordinal).Prepend(root);
+        return all.Where(x=>ids.Contains(x.Info.Id) && x.Info.Id!=root.Info.Id)
+            .DistinctBy(x=>x.Info.Id).OrderBy(x=>x.Info.Id,StringComparer.Ordinal).Prepend(root)
+            .Select(s=>new Input(s.Info,s.Calls,s.Turns,s.Started,s.Busy));
+    }
+    public bool Matches(Snapshot root,Frame? frame)=>
+        ReferenceEquals(timings,frame?.Timings) && Inputs(root,frame).SequenceEqual(inputs);
+    public CallIndex(Snapshot root,Frame? frame)
+    {
+        inputs=Inputs(root,frame).ToArray();
+        timings=frame?.Timings;
         var steps=new List<CallStep>();
-        foreach(var s in sources){
+        foreach(var s in inputs){
             int agent=Labels.Count;
             Labels.Add(s.Info.Id,agent==0?(s.Info.Parent==""?"主会话":"当前代理"):$"子{agent}");
             Names.Add(s.Info.Id,s.Info.Name);
@@ -50,7 +62,7 @@ sealed class CallIndex
                 }
                 var turn=turns.GetValueOrDefault(c.Turn);
                 bool running=turn==null && busy && c.At>=s.Started;
-                var timing=frame?.Timings?.GetValueOrDefault(c.Response)?.For(s.Info.Id,c);
+                var timing=timings?.GetValueOrDefault(c.Response)?.For(s.Info.Id,c);
                 steps.Add(new(s.Info,agent,i+1,round,c,turn,running,timing));
             }
         }

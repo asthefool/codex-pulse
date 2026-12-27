@@ -1,3 +1,4 @@
+using System.Windows.Automation.Peers;
 using static CodexPulse.UI;
 namespace CodexPulse;
 
@@ -5,8 +6,9 @@ namespace CodexPulse;
 sealed partial class CallTable : ListPage
 {
     const int Count=30;
-    const double CellSize=13.5, LabelSize=12.5, StepHeight=32, TurnHeight=36;
-    static string RowFill(int index)=>index%2==0?Surface:Dark?"#26292E":"#F7F8FA";
+    const double CellSize=13.5, LabelSize=12.5, StepHeight=28, TurnHeight=30;
+    static string RowFill(int index)=>index%2==0?Surface:Dark?"#2A2D33":"#F8F8F9";
+    static TextBlock ColumnTitle(string label)=>T(label,LabelSize,Ink,true);
     const string Threshold="命中率低于 60%、单次费用达到 $0.30 或单步首字超过 8 秒";
     const string SpeedGuide="单步速度 = 正文 Token ÷ 首字后的输出秒数，单位为 tok/s。正文包括工具参数。";
     const string FirstGuide="首字从本机 codex-lb 收到请求算到首个有效输出，可能是正文、推理或工具调用。";
@@ -16,7 +18,7 @@ sealed partial class CallTable : ListPage
         <100000=>$"{ms/1000d:0.00}s", _=>$"{ms/60000}m{ms/1000%60:00}s"
     };
     static Brush SpeedInk(double? speed)=>speed switch{
-        null=>B(Slate),>=60=>Paint(Shade.Blue),>=35=>B(Teal),>=20=>Paint(Shade.Warning),_=>Paint(Shade.Danger)};
+        null=>B(Muted),>=35=>B(Ink),>=20=>Paint(Shade.Warning),_=>Paint(Shade.Danger)};
     static string TimingTip(CallStep step){
         if(step.Timing is not {} time)return NoTiming+"。\n只显示单次请求的实测值，旧记录可能缺失。";
         string lines=$"本步耗时 {time.Duration:N0} ms";
@@ -53,7 +55,8 @@ sealed partial class CallTable : ListPage
     ViewMode mode=ViewMode.Steps;
     readonly Border switcher=new(), headings=new();
     readonly StackPanel pager;
-    readonly Grid stepHeader;
+    readonly Grid stepHeader,turnHeader;
+    readonly ColumnMap stepColumns,turnColumns,summaryColumns;
     // 整个任务都没有逐步计时时，收起两列。翻页或筛选不会让表头来回跳动。
     internal bool TimedColumns {get;private set;}=true;
     readonly StackPanel rounds=new(), summaryRows=new();
@@ -61,6 +64,10 @@ sealed partial class CallTable : ListPage
     CallIndex index=null!;
     CallKey? anchor, pinned;
     CallStep[] matches=[];
+    (string? source,string? model,string? effort) facets;
+    CallTotals? matchedTotals;
+    IGrouping<CallKey,CallStep>[]? matchedRounds;
+    IGrouping<CallKey,CallStep>[]? groups;
     internal CallTotals? SummaryTotals {get;private set;}
     internal bool DetailsOpen=>pinned!=null;
     internal int Pending {get;private set;}
@@ -73,17 +80,27 @@ sealed partial class CallTable : ListPage
             mode=(ViewMode)i;
             Modes(x);
             Choose(filtered,0,jump:true);
-        },from,69,LabelSize,26);
+        },from,67,LabelSize,26);
     }
 
-    public CallTable(ScrollViewer viewer,Action<bool,int> change):base(viewer,StepHeight)
+    public CallTable(ScrollViewer viewer,Action<bool,int> change,PanelLayout? layout=null):base(viewer,StepHeight)
     {
+        var config=layout??new PanelLayout();
+        // 这里按数据字段顺序声明宽度。表头、正文与合计都复用同一份展示顺序。
+        stepColumns=new(config.Visible("steps"),("input",62),("thought",45),("body",46),("cache",61),
+            ("ttft",55),("speed",52),("cost",65));
+        // 轮次耗时经常达到四位秒数，给步数和耗时之间留出清晰的列缝。
+        turnColumns=new(config.Visible("rounds"),("count",36),("duration",70),("input",60),
+            ("thought",46),("body",46),("cache",57),("cost",63));
+        summaryColumns=new(config.Visible("summary"),("count",48),("input",72),("thought",60),
+            ("body",60),("cost",80),("share",65));
+        turnHeader=TurnColumns(turnColumns);
         Viewer.Content=null;
         Viewer.Content=new Grid{Children={rows,rounds,summaryRows}};
         changed=change;
         Border Arrow(bool back){
             string name=back?"上一页":"下一页";
-            var b=Btn(name,()=>Choose(filtered,page+(back?-1:1)),false,null,Hover,Line);
+            var b=Btn(name,()=>MovePage(back?-1:1),false,null,Hover,Line);
             b.Width=b.Height=30;
             b.Padding=new(0);
             b.ToolTip=name;
@@ -103,7 +120,7 @@ sealed partial class CallTable : ListPage
         Modes();
         for(int i=0;i<pickers.Length;i++)pickers[i]=Picker((Facet)i);
         var controls=Cells((0,switcher),(-1,Gap(1)),(91,pickers[0]),(6,Gap(1)),(105,pickers[1]),(6,Gap(1)),(91,pickers[2]));
-        controls.Margin=new(5,0,5,6);
+        controls.Margin=new(4,1,4,5);
         pager=Row(previous,number,next);
         footerTotals=new Viewbox{Child=Row(count,estimate),StretchDirection=StretchDirection.DownOnly,
             HorizontalAlignment=HorizontalAlignment.Center,Margin=new(8,0,8,0)};
@@ -111,9 +128,9 @@ sealed partial class CallTable : ListPage
         var foot=Cells((132,filterSlot),(-1,new Grid{Children={footerTotals,latest}}),(132,pager));
         filterSlot.HorizontalAlignment=HorizontalAlignment.Left;
         pager.HorizontalAlignment=HorizontalAlignment.Right;
-        foot.Margin=new(15,9,15,10);
-        var bottom=Box(Stack(new Border{Height=1,Background=B(Line)},foot),Dark?"#25282D":"#F7F8FA",0,0);
-        bottom.CornerRadius=new(0,0,11,11);bottom.Margin=new(-9,4,-9,-9);
+        foot.Margin=new(4,6,4,0);
+        var bottom=Stack(new Border{Height=1,Background=B(Line)},foot);
+        bottom.Margin=new(0,4,0,0);
         SetDock(bottom,Dock.Bottom);
         stepHeader=StepHeader();
         headings.BorderBrush=B(Line);
@@ -137,8 +154,12 @@ sealed partial class CallTable : ListPage
         title.FontWeight=number.FontWeight=FontWeights.SemiBold;
         title.Margin=new(0,0,10,0);
         var close=Btn("收起详情",CloseDetail);
-        close.Padding=new(4,0,4,0);
-        close.Child=T("×",15,Muted);
+        close.Width=close.Height=26;
+        close.Padding=new(0);
+        close.Child=new System.Windows.Shapes.Path{
+            Data=Geometry.Parse("M2 2 L10 10 M10 2 L2 10"),Width=12,Height=12,Stroke=B(Muted),StrokeThickness=1.5,
+            StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round,
+            HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center};
         close.ToolTip="收起详情";
         title.MaxWidth=406;
         string waitColor=Dark?"#91B7FF":"#5089DF",outputColor=Dark?"#51CDB5":"#159E87";
@@ -155,16 +176,20 @@ sealed partial class CallTable : ListPage
         timeline=Cells((0,Row(Phase("首字",waitColor,delay),Gap(16),Phase("输出",outputColor,outputTime))),
             (-1,phases),(0,rate));
         var times=new Grid{Height=22,Children={timeline,timingNote}};
-        var detail=Stack(Pair(Fit(title,true),Row(duration,Gap(8),close)),Gap(3),times,Gap(6),fields);
+        var detail=Stack(Pair(Fit(title,true),Row(duration,Gap(8),close)),Gap(1),times,Gap(5),fields);
         inspector=Sheet(detail,0);
-        inspector.Padding=new(17,8,14,8);
-        inspector.Margin=new(0,8,0,0);
+        inspector.Padding=new(15,6,14,8);
+        inspector.Margin=new(0,CardGap,0,0);
         SetDock(inspector,Dock.Bottom);
         Children.Add(inspector);
         inspector.Visibility=Visibility.Collapsed;
 
         Viewer.ScrollChanged+=(_,a)=>{
-            if(a.ViewportHeightChange!=0 && mode==ViewMode.Turns)AlignTurns();
+            if(mode==ViewMode.Turns){
+                if(a.ViewportHeightChange!=0)AlignTurns();
+                UpdateTurnViewport();
+                return;
+            }
             if(mode!=ViewMode.Steps || a.VerticalChange==0 || rows.IsMouseOver || VisibleCount==0)return;
             for(int i=0;i<VisibleCount;i++){
                 var row=(LineItem)rows.Children[i];
@@ -180,7 +205,7 @@ sealed partial class CallTable : ListPage
         list=new Grid{Children={Viewer,message}};
         var body=new DockPanel{Children={head,bottom,list}};
         var table=Sheet(new Grid{Children={body,overlay}},0);
-        table.Padding=new(10,11,10,10);
+        table.Padding=new(10,9,10,8);
         Children.Add(table);
         PreviewMouseDown+=(_,e)=>{
             if(openPicker==null || e.OriginalSource is not DependencyObject hit)return;
@@ -195,57 +220,130 @@ sealed partial class CallTable : ListPage
             else if(e.Key==Key.Tab)CloseMenu();
         };
         IsHitTestVisibleChanged+=(_,_)=>{if(!IsHitTestVisible)CloseMenu();else PrepareRounds();};
+        IsVisibleChanged+=(_,_)=>{if(IsVisible)PrepareRounds();};
         Loaded+=(_,_)=>PrepareRounds();
         SizeChanged+=(_,_)=>CloseMenu();
     }
 
-    static Grid StepHeader()
+    Grid StepHeader()
     {
-        var labels=Columns(new Border(),["步骤","模型 / 档位","输入","思考","正文","缓存","首字","速度","费用"],out var text,true);
+        var text=new[]{"步骤","模型 / 档位","输入","思考","正文","缓存","首字","速度","费用"}
+            .Select(ColumnTitle).ToArray();
+        text[1].Margin=new(0,0,5,0);
+        var labels=Columns(stepColumns,new Border(),text[0],text[1],text.Skip(2).Select(t=>new Viewbox{Child=t,
+            StretchDirection=StretchDirection.DownOnly,HorizontalAlignment=HorizontalAlignment.Right,
+            Margin=new(7,0,0,0)}).ToArray());
         text[6].ToolTip=FirstGuide;
         text[7].ToolTip=SpeedGuide;
-        text[7].Inlines.Add(new System.Windows.Documents.Run(" t/s"){FontFamily=StatusStrip.Face,FontSize=11.5,Foreground=B(Muted)});
+        text[7].Inlines.Add(new System.Windows.Documents.Run(" t/s"){FontFamily=ReadingFace,FontSize=11,FontWeight=FontWeights.Normal,Foreground=B(Muted)});
         labels.Height=29;
         labels.ToolTip="点击单步展开或收起精确读数。主、子代理分别编号。输入含缓存。\n"+SplitTip+
             "\n"+SpeedGuide+" 费用按单次 API 用量估算。";
         return labels;
     }
 
-    static Grid Columns(Border dot,string[] text,out TextBlock[] blocks,bool headings=false)
+    // 数字固定单行，文本变化只重绘单元格，不让整张表重排。
+    internal sealed class NumberCell:FrameworkElement
     {
-        var cells=text.Select((label,i)=>{
-            var value=T(label,headings?LabelSize:i==0?13:CellSize,headings||i==0?Muted:i==3?Purple:Ink);
-            if(headings)value.FontWeight=FontWeights.Normal;
-            if(i>=2)value.TextAlignment=TextAlignment.Right;
-            if(!headings && i is 5 or 7 or 8)value.FontWeight=FontWeights.SemiBold;
-            return value;
-        }).ToArray();
-        blocks=cells;
-        cells[1].Margin=new(0,0,5,0);
-        Viewbox Number(int i)=>new(){Child=cells[i],StretchDirection=StretchDirection.DownOnly,
-            HorizontalAlignment=HorizontalAlignment.Right,Margin=new(7,0,0,0)};
-        // 数字列与模型列按比例一起缩放，保留列间空白。步骤列容纳代理编号与四位步号。
-        var grid=Cells((7,dot),(69,cells[0]),(-145,cells[1]),(-52,Number(7)),(-55,Number(6)),
-            (-62,Number(2)),(-45,Number(3)),(-46,Number(4)),(-61,Number(5)),(-65,Number(8)));
-        if(headings){
-            foreach(int i in new[]{5,8}){
-                var divider=new Border{Width=1,Height=12,Background=B(Line),VerticalAlignment=VerticalAlignment.Center,
-                    HorizontalAlignment=HorizontalAlignment.Left,Margin=new(6,0,0,0)};
-                Grid.SetColumn(divider,i);grid.Children.Add(divider);
-            }
+        static readonly Typeface normal=new(ReadingFace,FontStyles.Normal,FontWeights.Normal,FontStretches.Normal);
+        static readonly Typeface bold=new(ReadingFace,FontStyles.Normal,FontWeights.SemiBold,FontStretches.Normal);
+        readonly Typeface face;
+        string text="";
+        Brush ink;
+        public string Text {
+            get=>text;
+            set{if(text==value)return;text=value;System.Windows.Automation.AutomationProperties.SetName(this,value);InvalidateVisual();}
         }
-        grid.Margin=new(4,0,9,0);
-        return grid;
+        public Brush Foreground {
+            get=>ink;
+            set{if(ink==value)return;ink=value;InvalidateVisual();}
+        }
+        public bool Underline {
+            get;
+            set{if(field==value)return;field=value;InvalidateVisual();}
+        }
+        sealed class Peer(NumberCell cell):FrameworkElementAutomationPeer(cell)
+        {
+            protected override AutomationControlType GetAutomationControlTypeCore()=>AutomationControlType.Text;
+            protected override string GetClassNameCore()=>"TextBlock";
+        }
+        protected override AutomationPeer OnCreateAutomationPeer()=>new Peer(this);
+        public NumberCell(string color,bool strong=false)
+        {
+            ink=B(color);
+            face=strong?bold:normal;
+            TextOptions.SetTextRenderingMode(this,TextRenderingMode.Grayscale);
+        }
+        // 只缓存界面线程上的短读数。字重、颜色、DPI 和低命中标记不能混用。
+        readonly record struct Key(string Text,Typeface Face,Brush Ink,double Dpi,bool Underline);
+        static readonly Dictionary<Key,(DrawingGroup Drawing,double Width,double Height)> labels=[];
+        static readonly Queue<Key> order=[];
+        protected override void OnRender(DrawingContext dc)
+        {
+            if(text.Length==0 || ActualWidth<=0 || ActualHeight<=0)return;
+            var dpi=VisualTreeHelper.GetDpi(this).PixelsPerDip;
+            var key=new Key(text,face,ink,dpi,Underline);
+            if(!labels.TryGetValue(key,out var entry)){
+                var run=new FormattedText(text,System.Globalization.CultureInfo.CurrentCulture,FlowDirection.LeftToRight,face,CellSize,ink,dpi);
+                var group=new DrawingGroup();
+                using(var g=group.Open()){
+                    g.DrawText(run,new Point());
+                    if(Underline)g.DrawLine(new Pen(ink,1){DashStyle=DashStyles.Dot},new(0,run.Baseline+1),new(run.Width,run.Baseline+1));
+                }
+                group.Freeze();
+                if(labels.Count>=2048)labels.Remove(order.Dequeue());
+                order.Enqueue(key);
+                labels[key]=entry=(group,run.Width,run.Height);
+            }
+            dc.DrawRectangle(Brushes.Transparent,null,new Rect(RenderSize));
+            double scale=Math.Min(1,Math.Min(ActualWidth/entry.Width,ActualHeight/entry.Height));
+            double x=ActualWidth-scale*entry.Width,y=(ActualHeight-scale*entry.Height)/2;
+            dc.PushTransform(new MatrixTransform(scale,0,0,scale,x,y));
+            dc.DrawDrawing(entry.Drawing);
+            dc.Pop();
+        }
     }
 
-    static void SetTimedColumns(Grid grid,bool visible)
+    // 每个视图只解析一次布局。隐去的列不挂进视觉树，未到达的计时列保留位置以便原位恢复。
+    sealed class ColumnMap
     {
-        var widths=grid.ColumnDefinitions;
-        if ((widths[3].Width.Value>0)==visible)return;
-        widths[3].Width=visible?new(52,GridUnitType.Star):new(0);
-        widths[4].Width=visible?new(55,GridUnitType.Star):new(0);
-        foreach(UIElement item in grid.Children)
-            if(Grid.GetColumn(item) is 3 or 4)item.Visibility=visible?Visibility.Visible:Visibility.Collapsed;
+        readonly record struct Slot(int Index,GridLength Width,bool Timed);
+        readonly Slot[] slots;
+
+        public ColumnMap(string[] visible,params (string Key,double Width)[] fields)
+        {
+            var byKey=fields.Select((f,i)=>(f.Key,Slot:new Slot(i,new(f.Width,GridUnitType.Star),f.Key is "speed" or "ttft")))
+                .ToDictionary(pair=>pair.Key,pair=>pair.Slot);
+            slots=visible.Select(key=>byKey[key]).ToArray();
+        }
+        public Grid Attach(Grid row,params FrameworkElement[] values)
+        {
+            foreach(var slot in slots){
+                var cell=values[slot.Index];
+                Grid.SetColumn(cell,row.ColumnDefinitions.Count);
+                row.ColumnDefinitions.Add(new(){Width=slot.Width});
+                row.Children.Add(cell);
+            }
+            return row;
+        }
+        public void SetTiming(Grid row,bool visible)
+        {
+            int offset=row.ColumnDefinitions.Count-slots.Length;
+            for(int i=0;i<slots.Length;i++){
+                if(!slots[i].Timed)continue;
+                var column=row.ColumnDefinitions[offset+i];
+                if(column.Width.IsStar==visible)continue;
+                column.Width=visible?slots[i].Width:new(0);
+                row.Children[offset+i].Visibility=visible?Visibility.Visible:Visibility.Collapsed;
+            }
+        }
+    }
+
+    static Grid Columns(ColumnMap columns,Border dot,UIElement number,UIElement model,FrameworkElement[] values)
+    {
+        var grid=columns.Attach(Cells((7,dot),(69,number),(-145,model)),values);
+        grid.Margin=new(4,0,9,0);
+        return grid;
     }
 
     // 整行标记、单元格及筛选共同使用未舍入的读数。橙色费用只提示，不单独触发异常。
@@ -258,14 +356,40 @@ sealed partial class CallTable : ListPage
     };
     static Brush Paint(Shade value)=>B(ShadeColor(value));
     static string ShadeColor(Shade value)=>value switch{
-        Shade.Green=>Dark?"#55DA93":"#12804F",
-        Shade.Blue=>Dark?"#5ACBFD":"#0070B0",
-        Shade.Warning=>Dark?"#FFB64F":"#B45D00",
-        Shade.Danger=>Dark?"#FF8589":"#D42E41",
+        Shade.Green=>Teal,
+        Shade.Blue=>Dark?"#63C7F6":"#006FAB",
+        Shade.Warning=>Amber,
+        Shade.Danger=>Red,
         Shade.Muted=>Muted, _=>Ink
     };
     static bool Flag(Shade cache,Shade fee,StepTiming? timing)=>
         cache is Shade.Danger or Shade.Warning || fee==Shade.Danger || timing?.First>8000;
+
+    // 步骤与轮次使用相同的来源标识。即使色相重复，也能按编号辨认代理。
+    sealed class SourceBadge:Border
+    {
+        readonly TextBlock label=T("主",11.5,Accent,true);
+        public SourceBadge()
+        {
+            CornerRadius=new(7);
+            VerticalAlignment=VerticalAlignment.Center;
+            HorizontalAlignment=HorizontalAlignment.Left;
+            Padding=new(5,1,5,1);
+            Child=new Viewbox{Child=label,StretchDirection=StretchDirection.DownOnly,MaxWidth=23};
+        }
+        public void Set(CallStep step)
+        {
+            var (ink,fill)=step.Agent==0?(Accent,Dark?"#314C6C":"#DCEBFF"):(step.Agent%3) switch{
+                1=>(Teal,Dark?"#1D4039":"#DDF5ED"),
+                2=>(Dark?"#FFB28A":"#A64A1A",Dark?"#4C322D":"#FDEBE1"),
+                _=>(Purple,Dark?"#393150":"#F0EAFF")
+            };
+            label.Text=step.Tag;
+            label.Foreground=B(ink);
+            Background=B(fill);
+            ToolTip=step.Source.Name;
+        }
+    }
 
     // 长模型名只在名称末尾省略，右边的思考等级始终单独留位。
     sealed class ProfileLabel:Border
@@ -276,9 +400,9 @@ sealed partial class CallTable : ListPage
             MaxWidth=limit;
             level.FontWeight=FontWeights.Normal;
             level.MaxWidth=78;
-            var badge=Box(level,Dark?"#12FFFFFF":"#0F394D74",0,4);
-            badge.Padding=new(4,0,4,1);badge.VerticalAlignment=VerticalAlignment.Center;
-            badge.Margin=new(5,0,0,0);
+            var badge=Box(level,Dark?"#10FFFFFF":"#0A30303C",0,4);
+            badge.Padding=new(4,.5,4,.5);badge.VerticalAlignment=VerticalAlignment.Center;
+            badge.Margin=new(4,0,0,0);
             Child=Pair(model,badge);
         }
         public void Set(ModelProfile profile)
@@ -288,76 +412,110 @@ sealed partial class CallTable : ListPage
         }
     }
 
+    protected override void SetRowVisible(Border row,bool visible)=>((LineItem)row).ShowContent(visible);
+
+    // 外层始终保留步号、焦点和命中区域。进入视口附近时才创建、填充单元格。
     sealed class LineItem:Border
     {
-        readonly TextDecorationCollection lowHitLine=LowHitLine();
-        static TextDecorationCollection LowHitLine()
-        {
-            var pen=new Pen(Paint(Shade.Danger),1){DashStyle=DashStyles.Dot,DashCap=PenLineCap.Round};
-            var lines=new TextDecorationCollection{new TextDecoration(TextDecorationLocation.Underline,pen,1,
-                TextDecorationUnit.Pixel,TextDecorationUnit.Pixel)};
-            lines.Freeze();
-            return lines;
-        }
-        readonly Border dot=new(){Width=4,Height=4,CornerRadius=new(2),Background=B(Amber),
-            HorizontalAlignment=HorizontalAlignment.Left,VerticalAlignment=VerticalAlignment.Center};
-        readonly TextBlock time,input,thought,body,cache,first,speed,fee;
-        readonly ProfileLabel model=new(158);
-        public Call Call=null!;
-        public UsageCost Cost {get;private set;}
-        public Brush FeeColor=>fee.Foreground;
-        public object FeeTip=>fee.ToolTip;
-        public Turn? Turn;
-        readonly Border source=new();
-        readonly Viewbox stepNumber=new(){StretchDirection=StretchDirection.DownOnly,HorizontalAlignment=HorizontalAlignment.Left};
+        readonly ColumnMap columns;
         public CallStep Step {get;private set;}=null!;
-        readonly string rest;
-        public LineItem(int index,Action<int> inspect,Action<LineItem> open)
+        public Call Call=>Step.Call;
+        bool timed,highlighted;
+        string rest;
+        LineContent? content;
+        public LineItem(ColumnMap columns,int index,Action<int> inspect,Action<LineItem> open)
         {
-            var line=Columns(dot,["","","","","","","","",""],out var cells);
-            (time,input,thought,body,cache,first,speed,fee)=
-                (cells[0],cells[2],cells[3],cells[4],cells[5],cells[6],cells[7],cells[8]);
-            line.Children.Remove(cells[1]);
-            model.Margin=new(0,0,3,0);
-            var identity=Fit(model,true);
-            Grid.SetColumn(identity,2);
-            line.Children.Add(identity);
+            this.columns=columns;
             rest=RowFill(index);
-            Height=StepHeight;CornerRadius=new(6);Background=B(rest);Child=line;
+            Height=StepHeight;CornerRadius=new(4);Background=B(rest);
             Focusable=true;
-            var slot=Cells((0,source),(5,Gap(1)),(-1,stepNumber));
-            slot.Margin=new(0,0,5,0);
-            source.CornerRadius=new(5);
-            source.VerticalAlignment=VerticalAlignment.Center;
-            source.HorizontalAlignment=HorizontalAlignment.Left;
-            source.Padding=new(4,1,4,1);
-            time.HorizontalAlignment=HorizontalAlignment.Right;
-            line.Children.Remove(time);
-            stepNumber.Child=time;
-            Grid.SetColumn(slot,1);
-            line.Children.Add(slot);
             Cursor=Cursors.Hand;
             MouseEnter+=(_,_)=>inspect(index);
-            GotKeyboardFocus+=(_,_)=>inspect(index);
+            GotKeyboardFocus+=(_,_)=>{ShowContent(true);inspect(index);};
             MouseLeftButtonUp+=(_,e)=>{e.Handled=true;open(this);};
             KeyDown+=(_,e)=>{if(e.Key is Key.Space or Key.Enter){e.Handled=true;open(this);}};
         }
-        public void Set(CallStep step,bool timed)
+        public void Set(CallStep step,bool showTiming)
         {
-            SetTimedColumns((Grid)Child,timed);
-            model.MaxWidth=timed?158:205;
-            var c=step.Call;
-            var t=step.Turn;
-            if(Step!=step){
-                Step=step;
-                Call=c;Turn=t;
-                time.Text=$"#{step.Number}";
-                var agent=T(step.Tag,11.5,step.Agent==0?Accent:Dark?"#FFB089":"#B95021",true);
-                source.Child=new Viewbox{Child=agent,StretchDirection=StretchDirection.DownOnly,MaxWidth=23};
-                source.Background=B(step.Agent==0?(Dark?"#293E56":"#E6EFFB"):(Dark?"#4C322D":"#FCEAE2"));
-                source.ToolTip=step.Source.Name;
-                time.ToolTip=$"{step.Tag} · 第 {step.Round} 轮 · {c.At:MM/dd HH:mm:ss}  点击查看详情";
+            if(timed==showTiming && Step==step)return;
+            timed=showTiming;
+            if(Step?.Key!=step.Key || Step.Agent!=step.Agent)
                 System.Windows.Automation.AutomationProperties.SetName(this,$"{step.Tag} 第 {step.Number} 步");
+            Step=step;
+            if(content?.Line.Visibility==Visibility.Visible)content.Set(step,timed);
+        }
+        public void ShowContent(bool visible)
+        {
+            if(!visible){
+                if(content!=null)content.Line.Visibility=Visibility.Collapsed;
+                return;
+            }
+            if(content==null){
+                content=new LineContent(columns);
+                Child=content.Line;
+                content.Highlight(highlighted);
+            }else if(content.Line.Visibility==Visibility.Visible)return;
+            content.Line.Visibility=Visibility.Visible;
+            content.Set(Step,timed);
+        }
+        public void Stripe(int index)
+        {
+            string fill=RowFill(index);
+            if(rest==fill)return;
+            rest=fill;
+            if(!highlighted)Background=B(rest);
+        }
+        public void Highlight(bool active)
+        {
+            if(active==highlighted)return;
+            highlighted=active;
+            content?.Highlight(active);
+            string fill=active?SelectedFill:rest;
+            if(IsLoaded)Motion.Soft(this,fill);else Background=B(fill);
+        }
+    }
+
+    sealed class LineContent
+    {
+        readonly ColumnMap columns;
+        readonly Border dot=new(){Width=4,Height=4,CornerRadius=new(2),Background=B(Amber),
+            HorizontalAlignment=HorizontalAlignment.Left,VerticalAlignment=VerticalAlignment.Center};
+        readonly TextBlock time=T("",13,Ink);
+        readonly NumberCell input,thought,body,cache,first,speed,fee;
+        readonly ProfileLabel model=new(158);
+        public readonly Grid Line;
+        readonly SourceBadge source=new();
+        readonly Viewbox stepNumber=new(){StretchDirection=StretchDirection.DownOnly,HorizontalAlignment=HorizontalAlignment.Left};
+        CallStep? shown;
+        bool timed;
+        public LineContent(ColumnMap columns)
+        {
+            this.columns=columns;
+            var values=Enumerable.Range(0,7).Select(i=>new NumberCell(Ink,i is 3 or 5 or 6){Margin=new(7,0,0,0)}).ToArray();
+            (input,thought,body,cache,first,speed,fee)=
+                (values[0],values[1],values[2],values[3],values[4],values[5],values[6]);
+            model.Margin=new(0,0,3,0);
+            var slot=Cells((0,source),(5,Gap(1)),(-1,stepNumber));
+            slot.Margin=new(0,0,5,0);
+            time.HorizontalAlignment=HorizontalAlignment.Right;
+            stepNumber.Child=time;
+            Line=Columns(columns,dot,slot,Fit(model,true),values);
+            thought.ToolTip=body.ToolTip=SplitTip;
+        }
+        public void Highlight(bool active)=>time.Foreground=B(active?Accent:Ink);
+        public void Set(CallStep step,bool showTiming)
+        {
+            if(shown==null || timed!=showTiming){
+                timed=showTiming;
+                columns.SetTiming(Line,timed);
+                model.MaxWidth=timed?158:205;
+            }
+            var c=step.Call;
+            if(shown!=step){
+                shown=step;
+                time.Text=$"#{step.Number}";
+                source.Set(step);
+                time.ToolTip=$"{step.Tag} · 第 {step.Round} 轮 · {c.At:MM/dd HH:mm:ss}  点击查看详情";
                 var profile=c.Profile;
                 model.Set(profile);
                 model.ToolTip=ProfileName(profile)+(c.Effort=="persistent"?" · Persistent":"")
@@ -365,16 +523,15 @@ sealed partial class CallTable : ListPage
                 input.Text=K(c.U.Input);
                 thought.Text=c.U.Reasoning is long r?K(r):"—";
                 body.Text=c.U.Body is long b?K(b):"—";
-                thought.ToolTip=body.ToolTip=SplitTip;
-                Cost=UsageCost.ForCall(c);
-                var money=CostShade(Cost);
+                var cost=UsageCost.ForCall(c);
+                var money=CostShade(cost);
                 var hit=CacheShade(c.U.Hit);
-                fee.Text=Cost.CallDollars;
+                fee.Text=cost.CallDollars;
                 fee.Foreground=Paint(money);
-                fee.ToolTip=Cost.Priced==0?Cost.CallTip:Cost.CallTip+"\n"+CostGuide;
+                fee.ToolTip=FeeTip(cost);
                 cache.Text=P(c.U.Hit);
                 cache.Foreground=Paint(hit);
-                cache.TextDecorations=hit==Shade.Danger?lowHitLine:null;
+                cache.Underline=hit==Shade.Danger;
                 cache.ToolTip=hit==Shade.Muted?"缺少有效的缓存或输入数据":
                     $"命中 {c.U.Cached:N0} / {c.U.Input:N0} Token   ·   {c.U.Hit:0.###}%\n"+CacheGuide;
                 long? wait=step.Timing?.First;
@@ -386,7 +543,7 @@ sealed partial class CallTable : ListPage
                     money==Shade.Danger?"单次费用高":null,wait>8000?"本步首字超过 8 秒":null
                 }.Where(reason=>reason!=null)):null;
                 first.Text=Seconds(wait);
-                first.Foreground=wait switch{null=>B(Slate),>=30000=>Paint(Shade.Danger),>8000=>Paint(Shade.Warning),_=>B(Ink)};
+                first.Foreground=wait switch{null=>B(Muted),>=30000=>Paint(Shade.Danger),>8000=>Paint(Shade.Warning),_=>B(Ink)};
                 speed.Text=step.Speed is double value && value>=1000?K(value):Rate(step.Speed);
                 speed.Foreground=SpeedInk(step.Speed);
                 var tip=TimingTip(step);
@@ -394,16 +551,8 @@ sealed partial class CallTable : ListPage
                 first.ToolTip=tip+"\n"+FirstGuide;
             }
         }
-        bool highlighted;
-        public void Highlight(bool active)
-        {
-            if(active==highlighted)return;
-            highlighted=active;
-            time.Foreground=B(active?Accent:Muted);
-            string fill=active?SelectedFill:rest;
-            if(IsLoaded)Motion.Soft(this,fill);else Background=B(fill);
-        }
     }
+    static string FeeTip(UsageCost cost)=>cost.Priced==0?cost.CallTip:cost.CallTip+"\n"+CostGuide;
 
     internal void Inspect(int i)
     {
@@ -444,7 +593,7 @@ sealed partial class CallTable : ListPage
         var c=item.Call;
         title.Text=$"{item.Step.Tag} #{item.Step.Number}  ·  {c.At:HH:mm:ss}  ·  {ProfileName(c.Profile)}";
         title.ToolTip=$"{c.At:yyyy/MM/dd HH:mm:ss}  ·  {ProfileName(c.Profile)}\n{item.Step.Source.Name}"+
-            $"\n整轮耗时 {Sec(item.Turn?.Duration)}  ·  工具 {Sec(item.Turn?.Tools)}";
+            $"\n整轮耗时 {Sec(item.Step.Turn?.Duration)}  ·  工具 {Sec(item.Step.Turn?.Tools)}";
         var step=item.Step;
         var time=step.Timing;
         duration.Text=time.HasValue?"本步耗时  "+Seconds(time.Value.Duration):"";
@@ -465,9 +614,10 @@ sealed partial class CallTable : ListPage
         totals[2].Text=$"{c.U.Output:N0}";
         totals[3].Text=c.U.Reasoning?.ToString("N0")??"—";
         totals[4].Text=c.U.Body?.ToString("N0")??"—";
-        totals[5].Text=item.Cost.Priced>0?item.Cost.Yuan:"未定价";
-        totals[5].Foreground=item.FeeColor;
-        totals[5].ToolTip=item.FeeTip;
+        var cost=UsageCost.ForCall(c);
+        totals[5].Text=cost.Priced>0?cost.Yuan:"未定价";
+        totals[5].Foreground=Paint(CostShade(cost));
+        totals[5].ToolTip=FeeTip(cost);
     }
 
     void Choose(bool filter,int number,double from=double.NaN,bool jump=false)
@@ -476,7 +626,59 @@ sealed partial class CallTable : ListPage
         if(jump)anchor=null;
         int actual=Update(snapshot,filter,number,jump,from,frame);
         changed(filtered,actual);
-        if(Motion.On && IsLoaded)Motion.Reveal(list);
+        if(IsLoaded)Motion.Reveal(list,replace:true);
+    }
+
+    void ResetPage()
+    {
+        CloseDetail();
+        RecycleExpansion();
+        expanded=null;
+        openRound=null;
+        ExpandedSteps=0;
+        (Viewer as WheelScroll)?.Stop();
+        Viewer.ScrollToTop();
+    }
+
+    internal void Reopen()
+    {
+        // 复用控件时仍按原来的入口打开第一页，清除上一次的临时筛选和展开状态。
+        Array.Clear(keys);
+        if(mode==ViewMode.Steps)return;
+        mode=ViewMode.Steps;
+        Modes();
+    }
+
+    // 同一批数据内翻页只换行，保留筛选、汇总和正在浏览的起点。
+    void MovePage(int delta)
+    {
+        int target=page+delta;
+        if(target<0 || target>=pages)return;
+        CloseMenu();
+        ResetPage();
+        page=target;
+        ShowPage(true);
+        changed(filtered,page);
+        if(IsLoaded)Motion.Reveal(list,horizontal:true,direction:delta,replace:true);
+    }
+
+    void ShowPage(bool reset)
+    {
+        int start=Pending+page*Count;
+        int remaining=(groups?.Length??matches.Length)-start;
+        int shown=mode==ViewMode.Summary?remaining:Math.Min(Count,remaining);
+        if(mode==ViewMode.Steps)ShowSteps(start,shown,reset);
+        else{
+            selected=-1;
+            VisibleCount=shown;
+            if(mode==ViewMode.Summary)ShowSummary();
+            else ShowTurns(groups![start..(start+shown)]);
+        }
+        number.Text=$"{page+1} / {pages}";
+        number.FontSize=pages>=100?11:13;
+        previous.IsEnabled=page>0;next.IsEnabled=page+1<pages;
+        previous.Opacity=previous.IsEnabled?1:.34;next.Opacity=next.IsEnabled?1:.34;
+        message.Visibility=shown==0?Visibility.Visible:Visibility.Collapsed;
     }
 
     public int Update(Snapshot s,bool filter,int requested,bool entering=false,double from=double.NaN,Frame? frame=null)
@@ -484,73 +686,83 @@ sealed partial class CallTable : ListPage
         if(entering)CloseMenu();
         bool rebuild=filterSlot.Child==null || filtered!=filter;
         bool reset=rebuild || entering || page!=requested;
-        if(index==null || !ReferenceEquals(snapshot,s) || !ReferenceEquals(frame,this.frame))index=new(s,frame);
         snapshot=s;
         this.frame=frame;
+        var prior=index;
+        if(index==null || !index.Matches(s,frame))index=new(s,frame);
+        bool newIndex=!ReferenceEquals(index,prior);
+        var selection=(keys[0],keys[1],keys[2]);
+        bool refilter=newIndex || rebuild || facets!=selection;
+        if(!refilter && !reset)return page;
         if(rebuild){
             filtered=filter;
             filterSlot.Child=Segments(["全部","仅异常"],filter?1:0,(i,x)=>Choose(i==1,0,x),from,56,LabelSize,26);
             filterSlot.ToolTip=Threshold;
         }
-        if(reset){
-            CloseDetail();
-            expanded=null;
-            openRound=null;
-            ExpandedSteps=0;
-            (Viewer as WheelScroll)?.Stop();
-            Viewer.ScrollToTop();
+        if(reset)ResetPage();
+        // 按步、按轮和汇总共用同一批匹配记录。仅切换视图时不重新筛选和计价。
+        bool unchanged=false;
+        if(newIndex){
+            TimedColumns=index.Steps.Any(x=>x.Timing?.First!=null);
+            stepColumns.SetTiming(stepHeader,TimedColumns);
         }
-        var oldMatches=matches;
-        matches=FilterCalls();
-        bool timed=index.Steps.Any(x=>x.Timing?.First!=null);
-        bool changedColumns=timed!=TimedColumns;
-        TimedColumns=timed;
-        if(changedColumns)SetTimedColumns(stepHeader,timed);
-        if(!reset && !changedColumns && mode!=ViewMode.Steps && matches.SequenceEqual(oldMatches))return page;
+        if(refilter){
+            facets=selection;
+            var next=FilterCalls();
+            unchanged=!reset && mode==ViewMode.Summary && matches.SequenceEqual(next);
+            if(!unchanged){
+                matches=next;
+                matchedTotals=null;
+                matchedRounds=null;
+            }
+        }
         bool steps=mode==ViewMode.Steps, summary=mode==ViewMode.Summary;
-        rows.Visibility=steps?Visibility.Visible:Visibility.Collapsed;
-        rounds.Visibility=mode==ViewMode.Turns?Visibility.Visible:Visibility.Collapsed;
-        summaryRows.Visibility=summary?Visibility.Visible:Visibility.Collapsed;
+        // 轮内展开和按步列表会同时缓存同一条记录，只有当前视图接受输入和自动化定位。
+        static void Activate(StackPanel panel,bool active){
+            panel.Visibility=active?Visibility.Visible:Visibility.Collapsed;
+            panel.IsHitTestVisible=active;
+        }
+        Activate(rows,steps);
+        Activate(rounds,mode==ViewMode.Turns);
+        Activate(summaryRows,summary);
         headings.Child=summary?null:steps?stepHeader:turnHeader;
         headings.Visibility=summary?Visibility.Collapsed:Visibility.Visible;
         pager.Visibility=summary?Visibility.Collapsed:Visibility.Visible;
-        var groups=mode==ViewMode.Turns?matches.GroupBy(x=>x.RoundKey).ToArray():null;
+        groups=mode==ViewMode.Turns?MatchedRounds():null;
         int length=groups?.Length??matches.Length;
         // 读旧记录时锁定起点，新步骤不推走正在查看的记录。汇总始终使用全部匹配数据。
         bool hold=!summary && !entering && !rebuild && (Pending>0 || page>0 || Viewer.VerticalOffset>0 ||
             Viewer.IsMouseOver || Viewer.IsKeyboardFocusWithin || pinned!=null || expanded!=null);
         Pending=hold && anchor!=null?Math.Max(0,groups!=null?Array.FindIndex(groups,x=>x.Key==anchor):
             Array.FindIndex(matches,x=>x.Key==anchor)):0;
+        // 另一页上的旧轮次收到新步骤时会排到最前面，不能把正在看的轮次藏进“新记录”。
+        if(!reset && groups!=null && expanded!=null && ReadingExpanded()){
+            int position=Array.FindIndex(groups,g=>g.Key==expanded);
+            if(position>=0){
+                Pending=Math.Min(Pending,position);
+                requested=(position-Pending)/Count;
+            }
+        }
         int total=length-Pending;
         anchor=total==0 || summary?null:groups!=null?groups[Pending].Key:matches[Pending].Key;
         pages=summary?1:Math.Max(1,(total+Count-1)/Count);
         page=Math.Clamp(requested,0,pages-1);
-        int start=Pending+page*Count;
-        int shown=summary?total:Math.Min(Count,total-page*Count);
-        SummaryTotals=null;
-        if(steps){ShowSteps(start,shown,reset);PrepareRounds();}
-        else{
-            selected=-1;
-            VisibleCount=shown;
-            if(summary)ShowSummary();
-            else ShowTurns(groups![start..(start+shown)]);
+        if(!unchanged){
+            SummaryTotals=null;
+            ShowPage(reset);
         }
-        number.Text=$"{page+1} / {pages}";
-        number.FontSize=pages>=100?11:13;
+        if(steps)PrepareRounds();
         count.Text=groups!=null?$"{length:N0} 轮 · {matches.Length:N0} 步":$"共 {length:N0} 步";
         // 与总汇总保持同一筛选范围，翻页时不显示容易误认成总额的单页小计。
-        var cost=SummaryTotals?.Cost??UsageCost.Sum(matches.Select(x=>x.Call));
+        var cost=(matchedTotals??=new CallTotals(matches)).Cost;
         estimate.Text=summary || cost.Priced==0?"":$"   ·   预估 {cost.CallDollars}{(cost.Partial?"*":"")}";
         footerTotals.ToolTip=$"匹配 {matches.Length:N0} 步，共 {index.Steps.Length:N0} 步，包含 {index.Labels.Count:N0} 个来源"+
             $"\n其中 {matches.Count(x=>x.Timing?.First!=null):N0} 步有首字时间，{matches.Count(x=>x.Speed!=null):N0} 步可测速。"+
-            (timed?"":"\n没有匹配的 codex-lb 首字计时，已收起速度与首字列。")+
+            (TimedColumns?"":"\n没有匹配的 codex-lb 首字计时，已收起速度与首字列。")+
             (cost.Missing>0?$"\n{cost.Missing:N0} 步未定价，费用仅计已定价步骤。":"\n费用合计包括所有匹配页面。");
         footerTotals.Visibility=Pending==0?Visibility.Visible:Visibility.Collapsed;
         latest.Visibility=Pending==0?Visibility.Collapsed:Visibility.Visible;
         if(Pending>0)((TextBlock)latest.Child).Text=$"↑ {Pending:N0} 条新记录";
-        previous.IsEnabled=page>0;next.IsEnabled=page+1<pages;
-        previous.Opacity=previous.IsEnabled?1:.34;next.Opacity=next.IsEnabled?1:.34;
-        message.Visibility=shown==0?Visibility.Visible:Visibility.Collapsed;
         bool constrained=filter || keys.Any(k=>k!=null);
         message.Children[3].Visibility=constrained?Visibility.Visible:Visibility.Collapsed;
         empty.Text=index.Steps.Length==0?"暂无调用记录":"没有符合条件的调用";
@@ -567,7 +779,7 @@ sealed partial class CallTable : ListPage
         LineItem? detail=null;
         for(int i=0;i<shown;i++){
             var step=matches[start+i];
-            if(i>=rows.Children.Count)rows.Children.Add(new LineItem(i,Inspect,Detail));
+            if(i>=rows.Children.Count)rows.Children.Add(new LineItem(stepColumns,i,Inspect,Detail));
             var row=(LineItem)rows.Children[i];
             row.Visibility=Visibility.Visible;
             row.Set(step,TimedColumns);

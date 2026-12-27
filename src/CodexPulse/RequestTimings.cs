@@ -66,6 +66,8 @@ static partial class Catalog
     static extern long sqlite3_column_int64(nint stmt,int col);
     [DllImport("winsqlite3",CallingConvention=CallingConvention.Cdecl)]
     static extern int sqlite3_column_type(nint stmt,int col);
+    [DllImport("winsqlite3",CallingConvention=CallingConvention.Cdecl)]
+    static extern int sqlite3_limit(nint db,int category,int value);
 
     internal static Dictionary<string,RequestSample>? ReadTimings(string path,string[] ids)
     {
@@ -74,7 +76,11 @@ static partial class Catalog
         int rc=sqlite3_open_v2(Encoding.UTF8.GetBytes(path+"\0"),out var db,1,0);
         try{
             if(rc!=0)return null;
-            foreach(var batch in ids.Chunk(256)){
+            // 有些计时库没有 request_id 索引，每批都要再扫一次日志。只查询当前连接的参数上限。
+            const int variableNumber=9;
+            int limit=sqlite3_limit(db,variableNumber,-1);
+            if(limit<=0)return null;
+            foreach(var batch in ids.Chunk(limit)){
                 string query="SELECT request_id,session_id,conversation_id,model,input_tokens,output_tokens,"+
                     "latency_ms,latency_first_token_ms FROM request_logs WHERE status='success' AND deleted_at IS NULL "+
                     "AND request_kind='normal' AND request_id IN ("+string.Join(',',Enumerable.Repeat("?",batch.Length))+")";

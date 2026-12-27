@@ -45,7 +45,7 @@ Codex Pulse is an independent **Windows 11 x64** tool, unaffiliated with OpenAI.
 
 1. Download [`CodexPulse-0.3.1-win-x64.zip`](https://github.com/asthefool/codex-pulse/releases/download/v0.3.1/CodexPulse-0.3.1-win-x64.zip) and check its SHA-256 against [SHA256SUMS.txt](https://github.com/asthefool/codex-pulse/releases/download/v0.3.1/SHA256SUMS.txt). The executable is unsigned. Verify the source before running it.
 2. Extract the whole folder to a user-writable location. Launch `CodexPulse.exe` as a regular user. The portable build includes the .NET desktop runtime.
-3. Choose **体验演示** for a synthetic demo, **本地记录** for local history or **连接 Codex** to attach to an open local chat. In an attached session, drag the bar horizontally to reposition it. Right-click it for settings or to exit.
+3. Choose **体验演示** for a synthetic demo, **本地记录** for local history or **连接 Codex** to attach to an open local chat. Hold the status bar for about 0.2 seconds, then drag it horizontally. Release to save its position. Right-click it for settings or to exit.
 
 <p align="center">
   <img src="assets/welcome.png" width="474" alt="First launch with demo, history and connect options">

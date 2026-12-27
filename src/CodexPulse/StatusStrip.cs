@@ -49,8 +49,6 @@ sealed class StatusStrip : StackPanel
         var t = T("", Em, InkColor);
         t.FontFamily = Face;
         t.FontWeight = FontWeights.Medium;
-        t.LayoutTransform = new ScaleTransform(1.055,1);
-        t.RenderTransform = new TranslateTransform(0, .8);
         t.TextTrimming = TextTrimming.None;
         t.TextWrapping = TextWrapping.NoWrap;
         t.VerticalAlignment = VerticalAlignment.Center;
@@ -64,7 +62,7 @@ sealed class StatusStrip : StackPanel
         VerticalAlignment = VerticalAlignment.Center;
         TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
         TextOptions.SetTextRenderingMode(this, TextRenderingMode.Grayscale);
-        TextOptions.SetTextHintingMode(this, TextHintingMode.Animated);
+        TextOptions.SetTextHintingMode(this, TextHintingMode.Fixed);
     }
     static (StackPanel, Border, TextBlock) Build(string key)
     {

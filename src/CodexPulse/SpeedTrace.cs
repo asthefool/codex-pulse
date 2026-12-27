@@ -6,7 +6,7 @@ sealed class SpeedTrace : FrameworkElement
 {
     static readonly DependencyProperty ProgressProperty=DependencyProperty.Register("Progress",typeof(double),typeof(SpeedTrace),
         new FrameworkPropertyMetadata(1d,FrameworkPropertyMetadataOptions.AffectsRender));
-    static readonly LinearGradientBrush Fade=new(Color.FromArgb(52,0,0,0),Colors.Transparent,90);
+    static readonly LinearGradientBrush Fade=new(Color.FromArgb(64,0,0,0),Colors.Transparent,90);
     static readonly LinearGradientBrush MiniFade=new(Color.FromArgb(38,0,0,0),Colors.Transparent,90);
     double[] before=[], values=[];
     bool live;
@@ -23,11 +23,21 @@ sealed class SpeedTrace : FrameworkElement
     double SampleX(int index,int count)=>Inset+Span*(count<=1?1:index/(count-1d));
     internal double SampleX(int index)=>SampleX(index,values.Length);
     public Action<int,int,double>? Inspect;
+    // 用量趋势的指针单独绘制。鼠标经过时保持曲线、渐变和网格不变。
+    internal Action<int,Point>? Hover;
+    internal Action? CurveChanged;
+    internal Point MarkerAt(double x)
+    {
+        double u=values.Length<=1?1:Math.Clamp((x-Inset)/Span,0,1);
+        double height=DisplayHeight(u,Math.Max(1,values.Max()),Blend);
+        return new Point(Inset+u*Span,ActualHeight-5-(ActualHeight-10)*height);
+    }
     double probe=-1;
     static readonly DependencyProperty MarkerProperty=DependencyProperty.Register("Marker",typeof(double),typeof(SpeedTrace),
         new FrameworkPropertyMetadata(0d,FrameworkPropertyMetadataOptions.AffectsRender));
     static readonly DependencyProperty BlendProperty=DependencyProperty.Register("Blend",typeof(double),typeof(SpeedTrace),
-        new FrameworkPropertyMetadata(1d,FrameworkPropertyMetadataOptions.AffectsRender));
+        new FrameworkPropertyMetadata(1d,FrameworkPropertyMetadataOptions.AffectsRender,
+            (d,_)=>((SpeedTrace)d).CurveChanged?.Invoke()));
     double[]? origin;
     int highlighted=-1;
 
@@ -64,7 +74,7 @@ sealed class SpeedTrace : FrameworkElement
             origin[i]=previous.DisplayHeight(i/(origin.Length-1d),max,blend);
         Loaded+=(_,_)=>BeginAnimation(BlendProperty,Motion.Glide(0,1,320));
     }
-    int ProbeIndex()=>Math.Clamp((int)Math.Round((probe-Inset)*(values.Length-1)/Span),0,values.Length-1);
+    int ProbeIndex(double x)=>Math.Clamp((int)Math.Round((x-Inset)*(values.Length-1)/Span),0,values.Length-1);
     // 跨过多个相邻采样点时缩短起步段，读数标签和光点使用同一条过渡曲线。
     internal static System.Windows.Media.Animation.DoubleAnimation FollowSample(double from,double to){
         var glide=Motion.Glide(from,to,65);
@@ -73,30 +83,35 @@ sealed class SpeedTrace : FrameworkElement
     }
     void Report(){
         if(Inspect==null || probe<0)return;
-        int i=values.Length==0?-1:ProbeIndex();
+        int i=values.Length==0?-1:ProbeIndex(probe);
         double target=values.Length<2?1:i/(values.Length-1d);
         if(i<0)highlighted=-1;
         else if(ZeroBased && (highlighted!=i || target!=(double)GetAnimationBaseValue(MarkerProperty))){
             double from=(double)GetValue(MarkerProperty);
             SetValue(MarkerProperty,target);
-            BeginAnimation(MarkerProperty,highlighted<0 || !Motion.On || !IsLoaded ? null :
-                Overview ? FollowSample(from,target) : Motion.Glide(from,target,95));
+            BeginAnimation(MarkerProperty,highlighted<0 || !Motion.On || !IsLoaded ? null : FollowSample(from,target));
             highlighted=i;
         }
         Inspect(i,values.Length,i<0?0:values[i]);
     }
     public SpeedTrace(){
         Height=63;ClipToBounds=true;
-        MouseEnter+=(_,e)=>{if(ZeroBased)InspectAt(e.GetPosition(this).X);};
-        MouseMove+=(_,e)=>InspectAt(e.GetPosition(this).X);
+        MouseEnter+=(_,e)=>{if(ZeroBased)InspectPoint(e.GetPosition(this));};
+        MouseMove+=(_,e)=>InspectPoint(e.GetPosition(this));
         MouseLeave+=(_,_)=>InspectAt(-1);
     }
-    internal void InspectAt(double x){
+    internal void InspectAt(double x)=>InspectPoint(new Point(x,0));
+    internal void InspectPoint(Point point){
+        double x=point.X;
+        if(Hover!=null){
+            Hover(x<0 || values.Length==0?-1:ProbeIndex(x),point);
+            return;
+        }
         if(Inspect==null)return;
         probe=x;
         if(x<0){highlighted=-1;Inspect(-1,0,0);}
         else{
-            if(ZeroBased && values.Length>0 && ProbeIndex()==highlighted)return;
+            if(ZeroBased && values.Length>0 && ProbeIndex(x)==highlighted)return;
             Report();
         }
         InvalidateVisual();
@@ -121,13 +136,13 @@ sealed class SpeedTrace : FrameworkElement
     }
     protected override void OnRender(DrawingContext dc){
         double w=ActualWidth,h=ActualHeight;
-        if(Inspect!=null)dc.DrawRectangle(Brushes.Transparent,null,new Rect(0,0,w,h));
+        if(Inspect!=null || Hover!=null)dc.DrawRectangle(Brushes.Transparent,null,new Rect(0,0,w,h));
         if(w<20 || values.Length==0)return;
         if(Overview){
             var faint=new Pen(B(Dark?"#3A3E45":"#E9ECF0"),.8){DashStyle=DashStyles.Dash};
             for(int y=1;y<=2;y++)dc.DrawLine(faint,new(Inset,h*y/3),new(w-Inset,h*y/3));
         }else if(ZeroBased){
-            var grid=new Pen(B(Line),.8){DashStyle=UsageTicks==null?DashStyles.Dash:DashStyles.Dot};
+            var grid=new Pen(B(Line),.85){DashStyle=UsageTicks==null?DashStyles.Dash:new DashStyle([2,3],0)};
             for(int y=1;y<=3;y++)dc.DrawLine(grid,new(0,h*y/4),new(w,h*y/4));
             int ticks=UsageTicks?.Length??(values.Length==7?4:Math.Min(5,values.Length));
             for(int n=1;n<ticks-1;n++){
@@ -194,7 +209,7 @@ sealed class SpeedTrace : FrameworkElement
         if(Overview && probe<0)dc.DrawEllipse(ink,new Pen(B(Surface),1.25),end,3.6,3.6);
         else if(UsageTicks==null || values.Length==1)dc.DrawEllipse(ink,null,end,2.8,2.8);
         if(Inspect!=null && probe>=0){
-            int i=ProbeIndex();
+            int i=ProbeIndex(probe);
             var p=ZeroBased && t>=1?OnCurve((double)GetValue(MarkerProperty)):At(i);
             dc.PushOpacity(.45);
             dc.DrawLine(new Pen(ink,1){DashStyle=DashStyles.Dot},new(p.X,0),new(p.X,h));

@@ -23,6 +23,11 @@ sealed class Child:IDisposable {
  [DllImport("user32")]static extern bool RegisterRawInputDevices(ref Device d,uint count,uint size);
  [DllImport("user32")]static extern uint GetRawInputData(nint h,uint command,nint data,ref uint size,uint header);
  [DllImport("user32")]static extern uint GetMessagePos();
+ // 用这条消息产生时的位置，避免界面线程繁忙时把松手后的光标移动计入拖动。
+ internal static NativePoint MessagePoint(){
+  uint pos=GetMessagePos();
+  return new NativePoint{X=(short)pos,Y=(short)(pos>>16)};
+ }
  internal Action<NativePoint>? Press;
  internal bool Listen(bool on,bool background=true){
   Device d=new(){Page=1,Usage=2,Flags=on?(background?0x100u:0u):1u,Target=on?Handle:0};
@@ -72,8 +77,7 @@ sealed class Child:IDisposable {
    uint size=128,header=(uint)(8+2*IntPtr.Size);
    uint len=GetRawInputData(l,0x10000003,buffer,ref size,header);
    if(len<=128 && len>=header+6 && Marshal.ReadInt32(buffer)==0 && (Marshal.ReadInt16(buffer,(int)header+4)&0x15)!=0){
-    uint pos=GetMessagePos();
-    Press(new NativePoint{X=(short)pos,Y=(short)(pos>>16)});
+    Press(MessagePoint());
    }
   }
   if(msg==0x21){handled=true;return 3;}return 0;
@@ -101,6 +105,39 @@ sealed class Child:IDisposable {
  public void Dispose(){
   if(!source.IsDisposed)source.Dispose();
   if(buffer!=0){Marshal.FreeHGlobal(buffer);buffer=0;}
+ }
+}
+
+// 一次按压只保留临时位置。按下与移动使用屏幕像素，确认松手后才换算成偏好中的 DIP。
+internal sealed class StripGesture(Slot start,int left,int width,Child.NativePoint down,int timestamp) {
+ const int HoldMs=200;
+ readonly double threshold=8*start.Scale;
+ readonly int origin=start.Right-left-width;
+ bool cancelled;
+ internal int? Preview {get;private set;}
+ internal bool Matches(Slot slot,int currentWidth)=>slot.Scale==start.Scale && currentWidth==width &&
+  Math.Abs(slot.Left-start.Left)<=1 && Math.Abs(slot.Right-start.Right)<=1 && Math.Abs(slot.Center-start.Center)<=1 &&
+  Math.Abs(slot.HostWidth-start.HostWidth)<=1 && Math.Abs(slot.HostHeight-start.HostHeight)<=1;
+
+ bool Still(Child.NativePoint p)=>Math.Abs(p.X-down.X)<threshold && Math.Abs(p.Y-down.Y)<threshold;
+ bool Horizontal(Child.NativePoint p)=>Math.Abs(p.Y-down.Y)<=16*start.Scale && Math.Abs(p.X-down.X)>=threshold &&
+  Math.Abs(p.X-down.X)>=1.5*Math.Abs(p.Y-down.Y);
+ // 以实际显示位置为起点。窄窗口可能已把原偏移限制在左边界。
+ int Shift(Child.NativePoint p)=>Math.Clamp(origin+down.X-p.X,0,start.Right-start.Left-width);
+ internal void Move(Child.NativePoint p,int time){
+  if(cancelled)return;
+  if(Preview==null){
+   if(Still(p))return;
+   // 快速划过或先向上下移出的手势不能在停顿后变成拖动，也不能误开面板。
+   if(unchecked(time-timestamp)<HoldMs || !Horizontal(p)){cancelled=true;return;}
+  }
+  Preview=Shift(p);
+ }
+ internal bool Click(Child.NativePoint p)=>!cancelled && Preview==null && Still(p);
+ internal int? Drop(Child.NativePoint p){
+  if(Preview==null || !Horizontal(p))return null;
+  int shift=Shift(p);
+  return shift==origin?null:(int)Math.Round(shift/start.Scale);
  }
 }
 
@@ -146,9 +183,16 @@ class Embedded(MonitorSignals signals, bool open,string? test,Action? waitForHos
  Child strip=null!,card=null!;
  int pid,tick,previousTab=-1;
  nint host;
- bool dragging,moved,menu,expanded,wasForeground,listening;
+ bool menu,expanded,wasForeground,listening;
+ StripGesture? press;
+ void CancelPress(){
+  if(press==null)return;
+  // ReleaseMouseCapture 会同步触发 LostMouseCapture。
+  press=null;
+  if(strip.Root.IsMouseCaptured)strip.Root.ReleaseMouseCapture();
+ }
  void Outside(Child.NativePoint p){
-  if(!expanded || menu || dragging)return;
+  if(!expanded || menu || press!=null)return;
   nint hit=Child.WindowFromPoint(p);
   if(hit==strip.Handle)return;
   if(hit==card.Handle && Host.GetWindowRect(card.Handle,out var r)){
@@ -161,33 +205,33 @@ class Embedded(MonitorSignals signals, bool open,string? test,Action? waitForHos
   if(listening){card.Listen(false);listening=false;}
   card.Press=null;
  }
- int x0,y0,right,mode;
+ int mode;
  long entered,left,painted,streamTick;
  string? metric;
  void FocusMetric(string? key){
   metric=key;
   (strip.Root.Child as StatusStrip)?.Highlight(key);
  }
- TipStage? ready;
+ // 悬停和详情共用分层窗口，各自保留视觉树。切回面板无需重新加载所有已排好的标签。
+ static Viewbox Layer()=>new(){StretchDirection=StretchDirection.DownOnly,VerticalAlignment=VerticalAlignment.Top,
+  Visibility=Visibility.Collapsed};
+ readonly Viewbox tipLayer=Layer(),dashboardLayer=Layer();
  void PrepareTips(){
-  if(mode!=0 || !prefs.Preview || menu || dragging || card.Root.Child is Viewbox {Child:TipStage})return;
-  var stage=ready??=new TipStage();
+  if(mode!=0 || !prefs.Preview || menu || press!=null || tipLayer.Child is TipStage old && old.Matches(prefs.Layout))return;
+  var stage=new TipStage(prefs.Layout);
   var s=engine.View.Current;
   foreach(string key in new[]{"速度","首字","上下文"}){
    stage.Refresh(key,s,ui.Active(s),false);
    stage.Align(280);
   }
-  if(card.Root.Child==null){
-   card.Root.Child=new Viewbox{Stretch=Stretch.Uniform,StretchDirection=StretchDirection.DownOnly,VerticalAlignment=VerticalAlignment.Top,Child=stage};
-   ready=null;
-  }
+  tipLayer.Child=stage;
  }
  void ShowTip(string key){
   transition++;
   if(dismiss!=0 || card.Root.Opacity<1)Motion.Fade(card.Root,1,95);
   FocusMetric(key);
   dismiss=0;
-  if(mode==1 && card.Root.Child is Viewbox {Child:TipStage stage} && MetricTip.Supports(key)){
+  if(mode==1 && tipLayer.Child is TipStage stage && stage.Matches(prefs.Layout) && MetricTip.Supports(key)){
    var s=engine.View.Current;
    stage.Refresh(key,s,ui.Active(s),true);
    Position();return;
@@ -195,6 +239,7 @@ class Embedded(MonitorSignals signals, bool open,string? test,Action? waitForHos
   mode=1;Layout(true);
  }
  Frame? shown;
+ Border? dashboardFrame;
  double panelWidth,panelHeight;
  bool firstPaint=true;
  volatile string sampling="";
@@ -248,15 +293,16 @@ class Embedded(MonitorSignals signals, bool open,string? test,Action? waitForHos
   (pid,host)=test!=null?(0,(nint)long.Parse(test)):found??Host.Find();
   if(test!=null)engine.View=Demo.Create();
   if(host==0 || !Child.IsWindow(host))throw new InvalidOperationException("请先打开 Codex");
-  Dark=IsDark(prefs.Theme);ui=new(prefs,()=>Layout(true),Quit){Collapse=Collapse};
+  Dark=IsDark(prefs.Theme);ui=new(prefs,()=>Layout(true),Quit){Collapse=Collapse,Interactive=true};
   useOverlay=overlay??prefs.Overlay;
   strip=new Child(host,"状态",useOverlay);card=new Child(host,"内容",useOverlay);
+  card.Root.Child=new Grid{Children={dashboardLayer,tipLayer}};
   strip.Root.Cursor=Cursors.Hand;
   if(test==null)_=Task.Run(()=>composer.Watch(host,cancel.Token));
   var popup=new ContextMenu();
   void Add(string title,Action action){var it=new MenuItem{Header=title};it.Click+=(_,_)=>action();popup.Items.Add(it);}
   Add("查看用量",()=>Open(0));Add("设置",()=>Open(4));Add("退出 Codex Pulse",Quit);
-  popup.Opened+=(_,_)=>{menu=true;Close();};popup.Closed+=(_,_)=>menu=false;
+  popup.Opened+=(_,_)=>{menu=true;CancelPress();Close();};popup.Closed+=(_,_)=>menu=false;
   strip.Root.ContextMenu=popup;
   strip.Root.MouseEnter+=(_,_)=>{
    entered=Environment.TickCount64;
@@ -264,30 +310,51 @@ class Embedded(MonitorSignals signals, bool open,string? test,Action? waitForHos
   };
   strip.Root.MouseLeave+=(_,_)=>{entered=0;left=Environment.TickCount64;};
   card.Root.MouseLeave+=(_,_)=>left=Environment.TickCount64;
+  // 连续翻页、滚动时，暂缓在 UI 线程预排其他标签。
+  card.Root.PreviewMouseDown+=(_,_)=>prepareAfter=Environment.TickCount64+420;
+  card.Root.PreviewMouseWheel+=(_,_)=>prepareAfter=Environment.TickCount64+420;
   card.Root.MouseLeftButtonUp+=(_,e)=>{if(!expanded && !e.Handled)Open();};
   strip.Root.MouseLeftButtonDown+=(_,e)=>{
-   if(!Child.GetCursorPos(out var cursor))return;
-   moved=false;dragging=true;x0=cursor.X;y0=cursor.Y;right=prefs.ComposerOffset;
-   strip.Root.CaptureMouse();e.Handled=true;
+   if(menu || !strip.Visible || lastAnchor is not {} anchor)return;
+   var cursor=Child.MessagePoint();
+   if(!strip.Root.CaptureMouse())return;
+   press=new(anchor,strip.Left,strip.Width,cursor,e.Timestamp);
+   e.Handled=true;
   };
   strip.Root.MouseMove+=(_,e)=>{
-   if(!dragging && !menu && test==null && mode==1 && strip.Root.Child is StatusStrip bar){
+   if(press==null && !menu && test==null && mode==1 && strip.Root.Child is StatusStrip bar){
     var key=bar.MetricAt(e.GetPosition(bar).X);
     if(key!=null && key!=metric)ShowTip(key);
     return;
    }
-   if(!dragging || !Child.GetCursorPos(out var p))return;
-   if(!moved && Math.Abs(p.X-x0)+Math.Abs(p.Y-y0)<6)return;
-   moved=true;Close();double scale=Scale;
-   prefs.ComposerOffset=Math.Max(0,right-(int)((p.X-x0)/scale));Position();
+   if(press is not {} gesture)return;
+   if(!strip.Root.IsMouseCaptured){CancelPress();return;}
+   // 同一条抬键消息可能先送达最后一次移动，留给 MouseLeftButtonUp 判断单击。
+   if(e.LeftButton!=MouseButtonState.Pressed)return;
+   bool starting=gesture.Preview==null;
+   gesture.Move(Child.MessagePoint(),e.Timestamp);
+   if(gesture.Preview==null)return;
+   if(starting)Close();
+   Position();
   };
   strip.Root.MouseLeftButtonUp+=(_,e)=>{
-   if(!dragging)return;
-   dragging=false;strip.Root.ReleaseMouseCapture();
-   if(moved)ui.SavePreferences();else if(expanded)Collapse();else Open();
+   if(press is not {} gesture)return;
    e.Handled=true;
+   var p=Child.MessagePoint();
+   // 松手前再确认几何和捕获，在最后一次移动之后切屏或失焦也要撤销。
+   Position();
+   if(press!=gesture || !strip.Root.IsMouseCaptured || !strip.Visible || !Foreground()){CancelPress();return;}
+   bool click=gesture.Click(p) && Host.GetWindowRect(strip.Handle,out var rect) &&
+    p.X>=rect.Left && p.X<rect.Right && p.Y>=rect.Top && p.Y<rect.Bottom;
+   CancelPress();
+   if(click){if(expanded)Collapse();else Open();return;}
+   if(gesture.Drop(p) is int offset && prefs.ComposerOffset!=offset){
+    prefs.ComposerOffset=offset;
+    ui.SavePreferences();
+   }
+   Position();
   };
-  strip.Root.LostMouseCapture+=(_,_)=>dragging=false;
+  strip.Root.LostMouseCapture+=(_,_)=>press=null;
   if(test==null)_=Task.Run(()=>engine.Watch(()=>pid,cancel.Token));
   if(test==null)_=Task.Run(()=>live.Watch(()=>(host,sampling),cancel.Token));
   timer.Tick+=(_,_)=>Tick();timer.Start();Layout(true);
@@ -299,27 +366,29 @@ class Embedded(MonitorSignals signals, bool open,string? test,Action? waitForHos
   else if(test==null)strip.Root.Dispatcher.InvokeAsync(PrepareTips,DispatcherPriority.ApplicationIdle);
  }
  double Scale=>Math.Max(1,Host.GetDpiForWindow(host)/96d);
- long holdDashboard,pendingOpen;
+ long holdDashboard,pendingOpen,prepareAfter;
  int transition;
  void Collapse(){
-  if(!expanded || !Motion.On || card.Root.Child is not Viewbox {Child:FrameworkElement page}){Close();return;}
+  if(!expanded || !Motion.On || dashboardFrame is not {} page){Close();return;}
   int id=++transition;
   Unlisten();FocusMetric(null);dismiss=0;expanded=false;mode=0;entered=0;
-  ui.Pin=null;engine.Pinned=null;engine.History=engine.IncludeAgents=false;previousTab=-1;
+  ui.Pin=null;engine.Select(null,-1);previousTab=-1;
   page.IsHitTestVisible=false;
   Motion.Dashboard(page,false,()=>{if(id==transition && mode==0)card.Hide();});
  }
  void Close(){
   transition++;
-  if(card.Root.Child is Viewbox {Child:TipStage stage})stage.Stop();
-  Unlisten();FocusMetric(null);dismiss=0;expanded=false;mode=0;card.Hide();entered=0;ui.Pin=null;engine.Pinned=null;engine.History=engine.IncludeAgents=false;previousTab=-1;}
+  if(tipLayer.Child is TipStage stage)stage.Stop();
+  Unlisten();FocusMetric(null);dismiss=0;expanded=false;mode=0;card.Hide();entered=0;ui.Pin=null;engine.Select(null,-1);previousTab=-1;}
  void Open(int? tab=null){
   pendingOpen=0;
-  transition++;FocusMetric(null);dismiss=0;Motion.Fade(card.Root,1,110);
+  transition++;FocusMetric(null);dismiss=0;
+  Motion.Fade(card.Root,1,110);
   mode=2;expanded=true;ui.Pin=null;ui.Navigate(tab??prefs.LastTab);
   if(expanded && !listening){card.Press=Outside;listening=card.Listen(true,test==null);}
  }
  internal void Detach(){
+  CancelPress();
   if(card!=null)Unlisten();
   timer.Stop();cancel.Cancel();card?.Dispose();strip?.Dispose();ui?.FlushPreferences();
  }
@@ -360,9 +429,15 @@ class Embedded(MonitorSignals signals, bool open,string? test,Action? waitForHos
   int dx=width-previous.HostWidth,dy=height-previous.HostHeight;
   return new Slot(previous.Left+dx,previous.Right+dx,previous.Center+dy,width,height,previous.At,previous.Scale);
  }
+ // 短暂的 UIA 空读不应打断翻页。以最后一次实测为准，重试不能续期。
+ internal static Slot? StableAnchor(Slot? current,Slot? previous,int width,int height,double scale,long now){
+  if(current!=null)return current.Fits(width,height,scale,now)?current:null;
+  return previous!=null && now-previous.At<=1500 && previous.Fits(width,height,scale,now)?previous:null;
+ }
  void Position(){
   if(!Child.GetClientRect(host,out var r) || r.Right<190 || r.Bottom<60 ||
      test==null && (Host.IsIconic(host) || useOverlay && !Foreground())){
+   CancelPress();
    if(useOverlay)Conceal();
    return;
   }
@@ -374,29 +449,33 @@ class Embedded(MonitorSignals signals, bool open,string? test,Action? waitForHos
   int px(double dip)=>(int)Math.Round(dip*d);
   long now=Environment.TickCount64;
   var anchor=test==null?composer.Current:new Slot(px(85),r.Right-px(190),r.Bottom-px(37),r.Right,r.Bottom,now,d);
+  if(test!=null && tick is >=38 and <=40)anchor=null;
+  var fallback=anchor==null && strip.Visible?lastAnchor:null;
+  anchor=StableAnchor(anchor,fallback,r.Right,r.Bottom,d,now);
   bool locating=false;
-  if(anchor==null || !anchor.Fits(r.Right,r.Bottom,d,now)){
+  if(anchor==null){
    locating=true;
+   CancelPress();
    strip.Hide();
    anchor=expanded && card.Visible?ResizeAnchor(lastAnchor,r.Right,r.Bottom,now):null;
    if(anchor==null){if(mode!=0)Close();return;}
   }else lastAnchor=anchor;
   int space=anchor.Right-anchor.Left;
-  if(space<px(18)){strip.Hide();if(mode!=0)Close();return;}
+  if(space<px(18)){CancelPress();strip.Hide();if(mode!=0)Close();return;}
   if(available!=space || strip.Root.Child==null){
     available=space;strip.Root.Child=ui.Capsule(engine.View.Current,space/d-3,strip.Root.Child as StatusStrip);
   }
   var content=(FrameworkElement)strip.Root.Child;
   content.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
   int width=Math.Min(space,px(content.DesiredSize.Width+1)),height=px(25);
-  int shift=Math.Clamp(px(prefs.ComposerOffset),0,space-width);
+  if(press!=null && !press.Matches(anchor,width))CancelPress();
+  int shift=Math.Clamp(press?.Preview??px(prefs.ComposerOffset),0,space-width);
   int x=anchor.Right-width-shift,y=anchor.Center-(height+1)/2;
-  if(dragging && moved)prefs.ComposerOffset=(int)Math.Round(shift/d);
   if(!locating)strip.Move(x,y,width,height,0);
   if(mode==0)return;
   int w=Math.Min(r.Right-px(14),px(panelWidth)),h=Math.Min(y-px(14),px(panelHeight));
   if(w<px(190)||h<px(75)){Close();return;}
-  if(expanded && card.Root.Child is Viewbox {Child:Border frame}){
+  if(expanded && dashboardFrame is {} frame){
    var layout=Panels.DashboardSize(w/d,h/d);
    frame.Width=layout.Width-frame.Margin.Left-frame.Margin.Right;
    frame.Height=layout.Height-frame.Margin.Top-frame.Margin.Bottom;
@@ -405,7 +484,7 @@ class Embedded(MonitorSignals signals, bool open,string? test,Action? waitForHos
   }
   int cx=Math.Clamp(x+width-w,px(7),Math.Max(px(7),r.Right-w-px(7)));
   int cy=y-h+(expanded?-px(6):px(5));
-  if(mode==1 && card.Root.Child is Viewbox {Child:TipStage stage} && content is StatusStrip bar){
+  if(mode==1 && tipLayer.Child is TipStage stage && content is StatusStrip bar){
    cx=Math.Clamp(x+width+px(186)-w,px(7),Math.Max(px(7),r.Right-w-px(7)));
    double scale=Math.Min(d,Math.Min(w/352d,h/320d));
    stage.Width=Math.Max(352,w/scale);stage.Height=h/scale;
@@ -415,23 +494,22 @@ class Embedded(MonitorSignals signals, bool open,string? test,Action? waitForHos
   card.Move(cx,cy,w,h,expanded?px(15):0);
  }
  void Layout(bool force){
-  if(dragging || menu)return;
+  if(press!=null || menu)return;
   var f=rangeFixture??engine.View;var now=Environment.TickCount64;
-  engine.History=expanded && ui.Tab is 2 or 3;
-  engine.IncludeAgents=expanded && ui.Tab==1;
-  engine.Pinned=expanded?ui.Pin:null;
+  engine.Select(expanded?ui.Pin:null,expanded?ui.Tab:-1);
   var reading=live.Current;
   bool active=prefs.LiveText && reading!=null && reading.Fresh && reading.Thread==f.Active &&
      (f.Current?.Messages.LastOrDefault()?.End??0)<DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()-(now-reading.Tick)-150;
   var newTick=active?reading!.Tick:0;
-  if(!force && shown==f && newTick==streamTick && now-painted<(f.Current?.Busy==true?2500:15000))return;
+  bool expired=expanded && ui.ReportExpired;
+  if(!force && !expired && shown==f && newTick==streamTick && now-painted<(f.Current?.Busy==true?2500:15000))return;
   if(!force && card.Inside && Mouse.LeftButton==MouseButtonState.Pressed)return;
   if(!force && card.Inside && expanded && ui.Tab==1 && shown==f)return;
   // 切页过程中保留正在运动的导航和内容，下一次刷新再追上最新快照。
   if(!force && expanded && now<holdDashboard)return;
-  // 用量统计刷新会替换整个滚动视口，等本次滚动结束再取最新数据。
-  if(!force && expanded && ui.Tab==2 && card.Root.Tag is DockPanel chartDock &&
-     Panels.Viewer(chartDock) is WheelScroll {Moving:true})return;
+  // 同一段滚轮惯性期间不插入新行或重排视口。停止后只取最新一帧。
+  if(!force && expanded && card.Root.Tag is DockPanel scrolling &&
+     Panels.Viewer(scrolling) is WheelScroll {Moving:true})return;
   bool streamChanged=streamTick!=newTick;
   streamTick=newTick;painted=now;
   if(streamChanged && !force && expanded && ui.Tab==0 && shown==f && ui.Summary is {Matching:true} summary && ui.Selected(f) is Snapshot snap){
@@ -441,7 +519,7 @@ class Embedded(MonitorSignals signals, bool open,string? test,Action? waitForHos
     return;
   }
   bool switching=expanded && card.Visible && previousTab>=0 && previousTab!=ui.Tab;
-  bool renderBody=force || ui.Tab==0 || shown!=f;
+  bool renderBody=force || ui.Tab==0 || shown!=f || expired;
   Dark=IsDark(prefs.Theme);
   // 数据未变的页签切换不需要重新测量状态栏，也不改变子窗口的位置。
   bool reuseStrip=switching && shown==f && !streamChanged && strip.Root.Child is StatusStrip { MatchesTheme:true };
@@ -457,34 +535,36 @@ class Embedded(MonitorSignals signals, bool open,string? test,Action? waitForHos
   if(mode!=0 && (!expanded || renderBody)){
    Motion.Entering=animate;
    FrameworkElement page;
-   var current=previousTab>=0?card.Root.Tag as DockPanel:null;
+   bool reversing=expanded && previousTab<0 && card.Visible && dashboardLayer.Visibility==Visibility.Visible;
    if(expanded){
-    double offset=previousTab==ui.Tab && !(force && ui.Tab==1) && card.Root.Tag is FrameworkElement old?Panels.Viewer(old).VerticalOffset:0;
-    var body=ui.Dashboard(f,switching,current);
+    var current=dashboardFrame?.Child as DockPanel;
+    var oldViewer=previousTab==ui.Tab && current!=null?Panels.Viewer(current):null;
+    double offset=oldViewer?.VerticalOffset??0;
+    var body=ui.Dashboard(f,switching,current,reopening:previousTab<0);
     // 动画期间固定数据快照，过渡结束后读取最新帧。快速切换只刷新最终停留页。
     if(switching && Panels.Pages(body).NeedsRefresh(f,ui.Selected(f)))shown=null;
     if(force && Motion.On)holdDashboard=Environment.TickCount64+(switching?240:ui.Tab==2?340:270);
     card.Root.Tag=body;
-    if(offset>0 && Panels.Viewer(body) is not WheelScroll {Moving:true})Panels.Viewer(body).ScrollToVerticalOffset(offset);
+    if(offset>0 && ui.Tab==2 && Panels.Viewer(body)!=oldViewer)Panels.Viewer(body).ScrollToVerticalOffset(offset);
     // 刚开始收起就重新打开时，让同一个面板从当前缩放和透明度折返。
-    if(card.Root.Child is Viewbox {Child:Border frame} &&
-       (previousTab>=0 || card.Visible && !frame.IsHitTestVisible)){
-     frame.IsHitTestVisible=true;
-     if(frame.Child!=body)frame.Child=body;
-     frame.Background=B(Motion.Paper);frame.BorderBrush=B(Line);page=frame;
-    }else page=Motion.Frame(body);
+    if(dashboardFrame==null)dashboardFrame=Motion.Frame(body);
+    else{
+     dashboardFrame.IsHitTestVisible=true;
+     if(dashboardFrame.Child!=body)dashboardFrame.Child=body;
+     dashboardFrame.Background=B(Motion.Paper);dashboardFrame.BorderBrush=B(Line);
+    }
+    page=dashboardFrame;
     if(animate && ui.Tab==0)ui.Summary?.RevealPlot();
     previousTab=ui.Tab;
     panelWidth=Panels.Width;
     panelHeight=Panels.Height;
    }else{
     card.Root.Tag=null;
-    var existing=(card.Root.Child as Viewbox)?.Child;
+    var existing=tipLayer.Child;
     if(MetricTip.Supports(metric)){
-     var cached=existing as TipStage??ready;
-     var stage=cached!=null && cached.Night==Dark?cached:new TipStage();
-     ready=null;
-     stage.Refresh(metric!,f.Current,ui.Active(f.Current),card.Visible && existing==stage);
+     var cached=existing as TipStage;
+     var stage=cached!=null && cached.Matches(prefs.Layout)?cached:new TipStage(prefs.Layout);
+     stage.Refresh(metric!,f.Current,ui.Active(f.Current),card.Visible && tipLayer.IsVisible && existing==stage);
      card.Root.Background=null;page=stage;
      ((StatusStrip)strip.Root.Child).Highlight(metric);
     }else page=ui.Preview(f.Current,existing as HoverSheet);
@@ -492,30 +572,40 @@ class Embedded(MonitorSignals signals, bool open,string? test,Action? waitForHos
     page.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
     panelWidth=page is TipStage?560:page.DesiredSize.Width;panelHeight=page is TipStage?320:page.DesiredSize.Height;
    }
-   // 重复悬停时复用容器，避免同一个面板被挂到两个父元素。
-   if(card.Root.Child is Viewbox view){
-    if(view.Child!=page)view.Child=page;
-   }else card.Root.Child=new Viewbox{Stretch=Stretch.Uniform,StretchDirection=StretchDirection.DownOnly,HorizontalAlignment=HorizontalAlignment.Stretch,VerticalAlignment=VerticalAlignment.Top,Child=page};
+   var view=expanded?dashboardLayer:tipLayer;
+   if(expanded && tipLayer.IsVisible && tipLayer.Child is TipStage tip)tip.Stop();
+   (expanded?tipLayer:dashboardLayer).Visibility=Visibility.Collapsed;
+   if(view.Child!=page)view.Child=page;
+   view.Visibility=Visibility.Visible;
    if(animate && page is TipStage){if(!card.Visible)Motion.OpenSheet(page);}
    else if(animate && page is HoverSheet hover)hover.Reveal();
-   else if(animate && expanded){if(!switching)Motion.Dashboard(page,true);}
+   else if(animate && expanded){if(!switching)Motion.Dashboard(page,true,reversing:reversing);}
    else if(animate)Motion.Reveal(page);
    firstPaint=false;
   }
   if(!reuseStrip)Position();
  }
- // 空闲时分次准备字体和控件模板，避免第一次点击承担所有页面的初始化开销。
- int warmTab;
+ // 只预排实际要用的面板，从上次停留的标签开始。每次空闲只准备一个视口。
  bool preparing;
  void WarmPage(){
-  if(warmTab>=Panels.Tabs.Length || mode!=0 || dragging || menu || cancel.IsCancellationRequested || engine.View.Current is not {} snapshot)return;
-  var preview=new Panels(prefs,()=>{},()=>{}){Tab=warmTab};
-  var single=new Frame(snapshot.Info.Id,[snapshot],1,"");
-  var page=Motion.Frame(preview.Dashboard(single));
+  preparing=false;
+  if(press!=null || menu || cancel.IsCancellationRequested || Environment.TickCount64<Math.Max(holdDashboard,prepareAfter))return;
+  var data=rangeFixture??engine.View;
+  if(expanded && card.Root.Tag is DockPanel dock){
+   if(Mouse.LeftButton==MouseButtonState.Pressed || Panels.Viewer(dock) is WheelScroll {Moving:true})return;
+   Motion.Entering=false;
+   ui.PrepareNext(dock,data);
+   return;
+  }
+  if(mode!=0 || card.Visible || strip.Inside || data.Current==null)return;
+  Motion.Entering=false;
+  if(dashboardFrame==null){
+   ui.Tab=prefs.LastTab;
+   dashboardLayer.Child=dashboardFrame=Motion.Frame(ui.Dashboard(data));
+  }else ui.PrepareNext((DockPanel)dashboardFrame.Child,data);
   var size=new Size(Panels.Width,Panels.Height);
-  page.Measure(size);
-  page.Arrange(new Rect(size));
-  warmTab++;
+  dashboardFrame.Measure(size);
+  dashboardFrame.Arrange(new Rect(size));
  }
  void Tick(){
   tick++;
@@ -527,25 +617,25 @@ class Embedded(MonitorSignals signals, bool open,string? test,Action? waitForHos
   long now=Environment.TickCount64;
   if(signals.Open.WaitOne(0))pendingOpen=now+15000;
   bool foreground=Foreground();
+  if(test==null && press!=null && (!foreground || Host.IsIconic(host) || Mouse.LeftButton!=MouseButtonState.Pressed))
+   CancelPress();
   if(test==null && useOverlay && (Host.IsIconic(host) || !foreground && !menu)){
    wasForeground=false;
-   if(dragging){dragging=false;strip.Root.ReleaseMouseCapture();}
    Conceal();return;
   }
   if(test==null && foreground!=wasForeground){
     wasForeground=foreground;
     if(foreground){composer.Refresh();RestoreLayer();}
-    else if(dragging){dragging=false;strip.Root.ReleaseMouseCapture();}
   }
   if(test==null && foreground && tick%8==0 && strip.Visible && Host.GetWindowRect(strip.Handle,out var box)){
     var hit=Child.WindowFromPoint(new(){X=(box.Left+box.Right)/2,Y=(box.Top+box.Bottom)/2});
     if(hit!=strip.Handle && hit!=card.Handle && Host.GetAncestor(hit,2)==host)RestoreLayer();
   }
-  if(test==null && (!foreground || Host.IsIconic(host)) && !menu && !dragging){
+  if(test==null && (!foreground || Host.IsIconic(host)) && !menu){
    sampling="";if(mode!=0)Close();if(Host.IsIconic(host))return;
   }
   sampling=prefs.LiveText && foreground && engine.View.Current?.Busy==true?engine.View.Active:"";
-  if(test==null && foreground && !dragging && !menu && !expanded && prefs.Preview && strip.Inside && strip.Root.Child is StatusStrip bar){
+  if(test==null && foreground && press==null && !menu && !expanded && prefs.Preview && strip.Inside && strip.Root.Child is StatusStrip bar){
    var key=bar.MetricAt(Mouse.GetPosition(bar).X);
    if(key!=null){
     if(mode==1 && key!=metric)ShowTip(key);
@@ -566,26 +656,34 @@ class Embedded(MonitorSignals signals, bool open,string? test,Action? waitForHos
   if(test==null && expanded && !listening && Mouse.LeftButton==MouseButtonState.Pressed && Child.GetCursorPos(out var pointer))Outside(pointer);
   Layout(false);Position();
   // 启动时定位输入框是异步的。等状态栏可用后再展开，避免首帧立即关闭面板。
-  if(pendingOpen!=0 && foreground && strip.Visible && !menu && !dragging && now<=pendingOpen)Open();
-  if(warmTab<Panels.Tabs.Length && mode==0 && !dragging && !menu && engine.View.Current!=null)
-   strip.Root.Dispatcher.InvokeAsync(WarmPage,DispatcherPriority.ApplicationIdle);
-  if(expanded && now>=holdDashboard && card.Root.Tag is DockPanel dock &&
-     Panels.Pages(dock).Children.Count<Panels.Tabs.Length && !preparing){
+  if(pendingOpen!=0 && foreground && strip.Visible && !menu && press==null && now<=pendingOpen)Open();
+  if(!preparing && now>=Math.Max(holdDashboard,prepareAfter) &&
+     (expanded || test==null && mode==0 && !card.Visible && !strip.Inside && engine.View.Current!=null) &&
+     (dashboardFrame==null || Panels.Pages((DockPanel)dashboardFrame.Child).Children.Count<Panels.Tabs.Length)){
    preparing=true;
-   strip.Root.Dispatcher.InvokeAsync(()=>{
-    preparing=false;
-    if(expanded && card.Root.Tag==dock && Environment.TickCount64>=holdDashboard && !cancel.IsCancellationRequested){
-     Motion.Entering=false;
-     ui.PrepareNext(dock,rangeFixture??engine.View);
-    }
-   },DispatcherPriority.ApplicationIdle);
+   strip.Root.Dispatcher.InvokeAsync(WarmPage,DispatcherPriority.ApplicationIdle);
   }
   if(test!=null)TestTick();
  }
  TipStage? original;
  Rect initialBounds;
+ bool stripPositionOk;
  Rect Bounds()=>new(card.Left,card.Top,card.Width,card.Height);
  void TestTick(){
+  // 在两种实际挂载方式下验证临时预览与撤销，不移动系统光标或读写用户偏好。
+  if(tick==2 && lastAnchor is {} anchor){
+   int shift=(int)Math.Round(55*anchor.Scale);
+   stripPositionOk=strip.Visible && strip.Left+strip.Width==anchor.Right;
+   press=new(anchor,strip.Left,strip.Width,new(),0);
+   press.Move(new(){X=-shift},300);
+   Position();
+   stripPositionOk&=strip.Left+strip.Width==anchor.Right-shift && prefs.ComposerOffset==0;
+  }
+  if(tick==3){
+   CancelPress();
+   Position();
+   stripPositionOk&=strip.Visible && strip.Left+strip.Width==lastAnchor?.Right && prefs.ComposerOffset==0;
+  }
   if(tick==5){
    using var cover=new Child(host,"遮挡测试",useOverlay);
    cover.Root.Background=B(Ink);
@@ -595,11 +693,11 @@ class Embedded(MonitorSignals signals, bool open,string? test,Action? waitForHos
   }
   if(tick==6)PrepareTips();
   if(tick==8){
-   ShowTip("速度");original=(TipStage)((Viewbox)card.Root.Child).Child;
+   ShowTip("速度");original=(TipStage)tipLayer.Child;
    revealStart=original.Opacity;initialBounds=Bounds();testTransition=true;
   }
   if(tick>=9 && tick<=20 && original is {} stage){
-   testTransition&=card.Visible && Bounds()==initialBounds && ((Viewbox)card.Root.Child).Child==stage && stage.Coverage is >=.33 and <=1.01;
+   testTransition&=card.Visible && Bounds()==initialBounds && tipLayer.Child==stage && stage.Coverage is >=.33 and <=1.01;
    if(tick==10){testTransition&=stage.Key=="速度";ShowTip("首字");}
    if(tick==11)testTransition&=stage.Key=="首字";
    if(tick==12)ShowTip("上下文");
@@ -637,13 +735,17 @@ class Embedded(MonitorSignals signals, bool open,string? test,Action? waitForHos
   if(tick==27 && engine.View.Current is {} sample)rangeFixture=RangeFixture(sample);
   if(tick==43)rangeFixture=null;
   if(tick is 24 or 27 or 43 or 48)ui.Navigate(ui.Tab+1);
-  if(tick==32)TestRange("近 30 天",30);
+  if(tick==32){
+   // 同一帧内折返，再次点选尚未换下的原按钮时，最后一次输入必须生效。
+   TestRange("近 30 天",30);TestRange("今天",1);TestRange("近 30 天",30);
+  }
   if(tick==34)TestRange("今天",1);
   if(tick==36)TestRange("近 7 天",7);
   if(tick is 33 or 35 or 37){
    curveMoving|=ui.HistoryChart is {Blend:<1};
    digitsMoving|=Descendants(card.Root).OfType<RollingValue>().Any(value=>value.Moving);
   }
+  if(tick is >=38 and <=41)rangesOk&=expanded && strip.Visible && card.Visible && ui.Tab==2;
   if(tick==42)rangesOk&=ui.HistoryChart is {Blend:>=.999} && ui.Days==7 &&
     !Descendants(card.Root).OfType<RollingValue>().Any(value=>value.Moving);
   if(tick==54){
@@ -654,13 +756,13 @@ class Embedded(MonitorSignals signals, bool open,string? test,Action? waitForHos
   if(tick==55)Open();
   if(tick==59){
    reopened=ui.Tab==Panels.Tabs.Length-1 && expanded && card.Visible && listening &&
-      card.Root.Child is Viewbox {Child:Border {IsHitTestVisible:true,Opacity:>.99}};
+      dashboardLayer is {IsVisible:true,Child:Border {IsHitTestVisible:true,Opacity:>.99}} && !tipLayer.IsVisible;
    Collapse();
   }
   if(tick==64){
    testCollapsed=!card.Visible;
    bool parent=strip.Attached && card.Attached;
-   File.WriteAllText(TestFile,JsonSerializer.Serialize(new {parent,midHeight,finalHeight,settled,layerCovered,layerRestored,initialTab,rangesOk,curveMoving,digitsMoving,reopened,inputReady,externalClosed,overviewScroll,reachedEnd,keptOffset,revealStart,revealEnd,testPanel,testTransition,testTabs,testCollapsed,strip.Width,strip.Height,cardWidth=card.Width,cardHeight=card.Height}));
+   File.WriteAllText(TestFile,JsonSerializer.Serialize(new {parent,stripPositionOk,midHeight,finalHeight,settled,layerCovered,layerRestored,initialTab,rangesOk,curveMoving,digitsMoving,reopened,inputReady,externalClosed,overviewScroll,reachedEnd,keptOffset,revealStart,revealEnd,testPanel,testTransition,testTabs,testCollapsed,strip.Width,strip.Height,cardWidth=card.Width,cardHeight=card.Height}));
    Quit();
   }
  }

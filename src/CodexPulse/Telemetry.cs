@@ -128,8 +128,23 @@ class Ledger(Meta info)
     DateTime last;
     Usage total = new(0, 0, 0, 0, 0);
     bool modern;
-    public Snapshot Freeze() => new(Info, calls.ToArray(), turns.ToArray(), compacts.ToArray(), total, window, shortQ, week, started, Union(intervals), last, skipped,messages.ToArray())
-        {ActiveProfile=started!=null?activeProfile:null,ActiveTurn=started!=null?turn:""};
+    Snapshot? frozen;
+    bool turnsRevised, compactsRevised;
+    long? toolTime = 0;
+    long Tools => toolTime ??= Union(intervals);
+    public Snapshot Freeze()
+    {
+        // 已发布的数组保持只读。调用和消息只追加，轮次和压缩记录还可能原位补写。
+        static T[] Copy<T>(List<T> rows, T[]? prior, bool revised = false) =>
+            !revised && prior != null && prior.Length == rows.Count ? prior : rows.ToArray();
+        var next = new Snapshot(Info, Copy(calls,frozen?.Calls), Copy(turns,frozen?.Turns,turnsRevised),
+            Copy(compacts,frozen?.Compacts,compactsRevised), total, window, shortQ, week, started,
+            Tools, last, skipped, Copy(messages,frozen?.Messages))
+            {ActiveProfile=started!=null?activeProfile:null,ActiveTurn=started!=null?turn:""};
+        turnsRevised = compactsRevised = false;
+        if (frozen != null && frozen == next) return frozen;
+        return frozen = next;
+    }
     public static long Union(IEnumerable<(long a, long b)> ranges)
     {
         long sum = 0, end = 0;
@@ -140,7 +155,10 @@ class Ledger(Meta info)
     {
         if (!seen.Add(c.Response)) return;
         if(c.Turn==turn && turn.Length>0)activeProfile=c.Profile;
-        if (compacts.Count > 0 && compacts[^1].After == 0) compacts[^1] = compacts[^1] with { After = c.U.Total };
+        if (compacts.Count > 0 && compacts[^1].After == 0) {
+            compacts[^1] = compacts[^1] with { After = c.U.Total };
+            compactsRevised = true;
+        }
         calls.Add(c);
         total = thread.Total > 0 ? thread : Usage.Sum([total,c.U]);
         // 迟到的用量回写所属轮次。已经发布的快照保持不变，下一帧才显示修正值。
@@ -148,12 +166,14 @@ class Ledger(Meta info)
         if(owner!="" && completed.TryGetValue(owner,out int position)){
             var prior=turns[position];
             turns[position]=prior with {Output=prior.Output+c.U.Output,Count=prior.Count+1};
+            turnsRevised = true;
         }else{
             var pending=pendingUsage.GetValueOrDefault(owner);
             pendingUsage[owner]=(pending.Output+c.U.Output,pending.Count+1);
         }
     }
-    public void Consume(string line)
+    public void Consume(string line)=>Consume(Encoding.UTF8.GetBytes(line));
+    void Consume(ReadOnlyMemory<byte> line)
     {
         try
         {
@@ -197,7 +217,7 @@ class Ledger(Meta info)
             switch (p.S("type"))
             {
                 case "task_started":
-                    started = at; turn = p.S("turn_id"); intervals.Clear();
+                    started = at; turn = p.S("turn_id"); intervals.Clear(); toolTime = 0;
                     if(turn=="")pendingUsage.Remove("");
                     activeProfile=profiles.TryGetValue(turn,out var profile)?profile:null;
                     window = p.N("model_context_window", window); break;
@@ -207,14 +227,16 @@ class Ledger(Meta info)
                         long start=p.N("started_at_ms"),end=p.N("completed_at_ms");
                         if(count>=16 && start>0 && end-start>=200)messages.Add(new(end,end-start,count));
                     }
-                    if (p.V("item").S("type") is "CommandExecution" or "McpToolCall" or "WebSearch" or "DynamicToolCall" or "ImageView")
+                    if (p.V("item").S("type") is "CommandExecution" or "McpToolCall" or "WebSearch" or "DynamicToolCall" or "ImageView") {
                         intervals.Add((p.N("started_at_ms"), p.N("completed_at_ms")));
+                        toolTime = null;
+                    }
                     break;
                 case "task_complete":
                     if (started != null && p.S("turn_id") == turn){
                         pendingUsage.Remove(turn,out var totals);
                         if(turn!="")completed[turn]=turns.Count;
-                        turns.Add(new(turn, at, p.N("duration_ms", -1), p.N("time_to_first_token_ms", -1), Union(intervals), totals.Output, totals.Count));
+                        turns.Add(new(turn, at, p.N("duration_ms", -1), p.N("time_to_first_token_ms", -1), Tools, totals.Output, totals.Count));
                         started = null;
                     }
                     break;
@@ -260,7 +282,8 @@ class Ledger(Meta info)
     }
     internal void Read(Stream stream)
     {
-        Offset=Lines.Read(stream,line=>{if(ordinal>=firstOwnRecord)Consume(line);},true,()=>ordinal++);
+        // 首条元数据确定继承边界后，只查找换行，不再拼接、解码继承的大段正文。
+        Offset=Lines.ReadUtf8(stream,Consume,true,()=>ordinal++,()=>ordinal<firstOwnRecord);
     }
 }
 
@@ -269,12 +292,17 @@ class Ledger(Meta info)
 // 在字节层面找换行，兼容 CRLF、跨块 UTF-8 和写入中的半行。
 static class Lines
 {
-    public static long Read(Stream stream, Action<string> take, bool telemetry,Action? advance=null)
+    public static long Read(Stream stream,Action<string> take,bool telemetry)=>
+        ReadUtf8(stream,line=>take(Encoding.UTF8.GetString(line.Span)),telemetry);
+
+    // 只在同步回调中使用缓冲区。历史汇总直接解析 UTF-8，不复制整行正文到 UTF-16。
+    internal static long ReadUtf8(Stream stream,Action<ReadOnlyMemory<byte>> take,bool telemetry,
+        Action? advance=null,Func<bool>? inherited=null)
     {
         long complete = stream.Position;
         byte[] buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(65536);
         using var partial = new MemoryStream();
-        bool skip = false;
+        bool skip = inherited?.Invoke() == true;
         try
         {
             int count;
@@ -295,13 +323,14 @@ static class Lines
                     if (end < 0) break;
                     if (!skip)
                     {
-                        var span = partial.Length > 0 ? partial.GetBuffer().AsSpan(0, (int)partial.Length) : chunk;
-                        if (span.StartsWith(Encoding.UTF8.Preamble)) span = span[3..];
-                        if (!span.IsEmpty && (!telemetry || span[0] == '{')) take(Encoding.UTF8.GetString(span));
+                        ReadOnlyMemory<byte> line = partial.Length > 0
+                            ? partial.GetBuffer().AsMemory(0,(int)partial.Length) : buffer.AsMemory(start,chunk.Length);
+                        if (line.Span.StartsWith(Encoding.UTF8.Preamble)) line = line[3..];
+                        if (!line.IsEmpty && (!telemetry || line.Span[0] == '{')) take(line);
                     }
                     // 起始序号包含已跳过的正文和世界状态，半行等下次读完再计数。
                     advance?.Invoke();
-                    skip = false; partial.SetLength(0);
+                    skip = inherited?.Invoke() == true; partial.SetLength(0);
                     complete = stream.Position - count + end + 1; start = end + 1;
                 }
             }

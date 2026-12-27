@@ -4,8 +4,9 @@ namespace CodexPulse;
 
 // 所有位置都按宿主客户区的物理像素记录。只请求几何属性，不读输入框内容。
 record Slot(int Left,int Right,int Center,int HostWidth,int HostHeight,long At,double Scale){
+ // 宿主边缘可能抖动一个物理像素，远小于工具栏预留的边距。
  public bool Fits(int width,int height,double scale,long now)=>
-    HostWidth==width && HostHeight==height && Scale==scale && now-At<=2400;
+    Math.Abs(HostWidth-width)<=1 && Math.Abs(HostHeight-height)<=1 && Scale==scale && now-At<=2400;
 }
 class Composer {
  static readonly TreeWalker walk=TreeWalker.RawViewWalker;
@@ -15,7 +16,6 @@ class Composer {
    new PropertyCondition(A.ControlTypeProperty,ControlType.CheckBox));
  public volatile Slot? Current;
  A? body;
- long refresh;
  static A? FindBody(nint h){
   var edits=A.FromHandle(h)?.FindAll(TreeScope.Descendants,editor);
   if(edits==null)return null;
@@ -50,9 +50,9 @@ class Composer {
   if(!Child.GetClientRect(h,out var area))return null;
   Child.NativePoint origin=new();
   if(!Child.ClientToScreen(h,ref origin))return null;
-  var ms=Environment.TickCount64;
-  if(body==null || ms>refresh){body=FindBody(h);refresh=ms+6500;}
-  if(body==null)return null;
+  // 已定位时只读取工具栏。节点失效、移出视口或宿主切换时再遍历整棵 UIA 树。
+  body??=FindBody(h);
+  if(body==null || body.Current.IsOffscreen){body=null;return null;}
   var bounds=body.Current.BoundingRectangle;
   if(bounds.IsEmpty){body=null;return null;}
   bounds.Offset(-origin.X,-origin.Y);
@@ -87,12 +87,15 @@ class Composer {
  public void Refresh(){if(wake.CurrentCount==0)wake.Release();}
  public async Task Watch(nint h,CancellationToken cancel){
   while(!cancel.IsCancellationRequested){
+   bool hadSlot=Current!=null;
    try{
     if(wake.Wait(0))body=null;
     if(Host.IsIconic(h)){Current=null;body=null;}
     else {Current=Read(h);if(Current==null)body=null;}
    }catch(Exception){body=null;Current=null;}
-   if(await wake.WaitAsync(Host.GetForegroundWindow()==h?(Current==null?180:210):1100,cancel))body=null;
+   // 后台也只在首次空读时快速复查一次，避免下一次轮询超过保留时限。
+   int delay=Host.GetForegroundWindow()==h || hadSlot && Current==null ? (Current==null?180:210) : 1100;
+   if(await wake.WaitAsync(delay,cancel))body=null;
   }
  }
  public static int Inspect(string dest){

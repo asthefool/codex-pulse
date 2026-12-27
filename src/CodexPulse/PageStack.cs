@@ -13,18 +13,46 @@ abstract class ListPage : DockPanel
         this.minimum=minimum;
         Viewer.Content=rows;
         Viewer.SizeChanged+=(_,_)=>FitRows();
-        Viewer.ScrollChanged+=(_,a)=>{if(a.ViewportHeightChange!=0)FitRows();};
+        Viewer.ScrollChanged+=(_,a)=>{
+            if(a.ViewportHeightChange!=0)FitRows();
+            else if(a.VerticalChange!=0)UpdateViewport();
+        };
+    }
+    // 外层行保留高度、焦点和滚动距离。只排版视口及上下缓冲区的文字和图标。
+    protected virtual void SetRowVisible(Border row,bool visible)=>
+        row.Child.Visibility=visible?Visibility.Visible:Visibility.Collapsed;
+    void UpdateViewport()
+    {
+        if(rows.Visibility!=Visibility.Visible || Viewer.ViewportHeight<=0)return;
+        double top=Viewer.VerticalOffset-2*minimum,bottom=Viewer.VerticalOffset+Viewer.ViewportHeight+2*minimum;
+        double y=0;
+        foreach(Border row in rows.Children){
+            if(row.Visibility==Visibility.Collapsed)continue;
+            double end=y+row.Height;
+            bool visible=end>top && y<bottom || row.IsKeyboardFocusWithin;
+            SetRowVisible(row,visible);
+            y=end;
+        }
     }
     // 让首屏恰好容纳整数行，按物理像素累计舍入，避免高缩放时尾行只露半截。
     protected void FitRows()
     {
         if(rows.Visibility!=Visibility.Visible)return;
         double height=Viewer.ViewportHeight;
-        if(height<minimum)return;
+        if(height<minimum){
+            // 首次测量前视口尚无尺寸，先给每行占位，避免首帧排完整个列表。
+            foreach(Border row in rows.Children){
+                row.Height=minimum;
+                if(height==0)SetRowVisible(row,false);
+            }
+            if(height>0)UpdateViewport();
+            return;
+        }
         int n=Math.Max(1,(int)(height/minimum));
         double scale=VisualTreeHelper.GetDpi(this).DpiScaleY;
         double Edge(int i)=>Math.Round(i*Math.Floor(height*scale+.001)/n)/scale;
         for(int i=0;i<rows.Children.Count;i++)((FrameworkElement)rows.Children[i]).Height=Edge(i+1)-Edge(i);
+        UpdateViewport();
     }
 }
 
@@ -37,6 +65,11 @@ sealed class PageStack : Grid
     int activeTab;
     public Border Current { get; private set; } = null!;
     public bool Has(int tab) => entries.ContainsKey(tab);
+    public bool Matches(int tab,Frame frame) => entries.TryGetValue(tab,out var entry) && ReferenceEquals(entry.Data,frame);
+    public void Discard(int tab)
+    {
+        if(entries.Remove(tab,out var entry))Children.Remove(entry.Page);
+    }
     public UIElement? Body(int tab)=>entries.GetValueOrDefault(tab)?.Page.Child;
     public ScrollViewer Viewer=>Current.Child is ListPage list?list.Viewer:(ScrollViewer)Current.Child;
 
@@ -85,7 +118,7 @@ sealed class PageStack : Grid
 
     public void Replace(int tab, Border page, Frame data, Snapshot? selected)
     {
-        if (entries.TryGetValue(tab, out var old)) Children.Remove(old.Page);
+        Discard(tab);
         entries[tab] = new(page, data, selected, DateTime.Now);
         page.Opacity = 0;
         page.IsHitTestVisible = false;
@@ -94,16 +127,15 @@ sealed class PageStack : Grid
         Children.Add(page);
     }
 
-    public void Show(int tab, bool slide)
+    public void Show(int tab, bool slide, bool reopening=false)
     {
         var previous = Current;
         int direction = tab > activeTab ? 1 : -1;
         activeTab = tab;
         Current = entries[tab].Page;
-        if (slide && Viewer.VerticalOffset>0) Viewer.ScrollToTop();
-        if (slide && previous?.Parent == this && previous.Opacity < .5)
-            previous = entries.Values.Select(e => e.Page).Where(p => p != Current)
-                .MaxBy(p => p.Opacity) ?? previous;
+        if ((slide || reopening) && Viewer.VerticalOffset>0) Viewer.ScrollToTop();
+        // 实时读数原位更新，不重新启动或撤掉正在合成的切页动画。
+        if (!slide && !reopening && previous==Current && Motion.On) return;
         bool animate = slide && Motion.On && previous?.Parent == this && previous != Current;
         foreach (var entry in entries.Values)
         {
@@ -113,11 +145,11 @@ sealed class PageStack : Grid
             System.Windows.Input.KeyboardNavigation.SetTabNavigation(page, active
                 ? System.Windows.Input.KeyboardNavigationMode.Continue
                 : System.Windows.Input.KeyboardNavigationMode.None);
-            if (animate && (active || page == previous)) continue;
+            if (animate) continue;
             page.BeginAnimation(OpacityProperty, null);
             page.Opacity = active ? 1 : 0;
             page.RenderTransform = Transform.Identity;
         }
-        if (animate) Motion.Turn(Current, previous!, direction);
+        if (animate) Motion.Turn(Current, Children.Cast<Border>(), direction);
     }
 }

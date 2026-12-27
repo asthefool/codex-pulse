@@ -34,9 +34,10 @@ $code = @(
     'CallFilters.cs', 'CallIndex.cs', 'CallTable.cs', 'CallViews.cs', 'Check.cs', 'Composer.cs'
     'ContextIndex.cs', 'ContextMeter.cs', 'DashboardWindow.cs', 'Demo.cs', 'Embedded.cs'
     'Host.cs', 'HoverSheet.cs', 'Interface.cs', 'Live.cs', 'MetricTip.cs', 'Motion.cs'
-    'Overview.cs', 'PageStack.cs', 'Panels.cs', 'PanelSettings.cs', 'Program.cs'
+    'LayoutEditor.cs', 'MetricBoard.cs', 'Overview.cs', 'PageStack.cs', 'PanelLayout.cs'
+    'Panels.cs', 'PanelSettings.cs', 'Program.cs'
     'RequestTimings.cs', 'RollingValue.cs', 'SessionList.cs', 'Sources.cs', 'SpeedTrace.cs'
-    'StatusStrip.cs', 'Telemetry.cs', 'TipStage.cs', 'UsageCost.cs', 'UsageTrend.cs'
+    'StatusStrip.cs', 'Telemetry.cs', 'TipStage.cs', 'UsageCost.cs', 'UsageReport.cs', 'UsageTrend.cs'
     'Welcome.cs', 'WheelScroll.cs'
     'GoogleSansFlex-Medium.ttf', 'GoogleSansFlex-OFL.txt', 'o200k_base.tiktoken', 'tiktoken-LICENSE.txt'
 )

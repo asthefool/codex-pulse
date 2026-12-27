@@ -130,12 +130,15 @@ class Live {
    var (h,t)=active();
    if(prior!=h || previous!=t){doc=turnRoot=null;previous=t;prior=h;window.Reset();Current=null;}
    if(t=="" || h==0){doc=turnRoot=null;window.Reset();await Task.Delay(350,token);continue;}
+   int delay=500;
    try{
     var (marker,text)=Read(h);
+    // 无正文时不要每 155 毫秒反复扫描整个文档。有正文后恢复原采样频率。
+    if(marker!="" && text.Length>0)delay=155;
     var now=window.Feed(t,marker,text,Environment.TickCount64);
     if(now!=null)Current=now;
    }catch(Exception){doc=turnRoot=null;}
-   await Task.Delay(155,token);
+   await Task.Delay(delay,token);
   }
  }
  public static int Probe(string path){
